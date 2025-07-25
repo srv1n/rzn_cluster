@@ -2,13 +2,29 @@
 name = "rzn_cluster"
 version = "0.1.0"
 edition = "2021"
-description = "A library for dimensionality reduction and clustering"
+rust-version = "1.70"
+
+# Package metadata
+description = "Lightweight dimensionality reduction and clustering library for high-dimensional data analysis in Rust"
 authors = ["Sarav"]
 license = "MIT"
-repository = "https://github.com/sarav/rzn_cluster"
 readme = "README.md"
+
+# Links
+repository = "https://github.com/sarav/rzn_cluster"
+homepage = "https://github.com/sarav/rzn_cluster"
+documentation = "https://docs.rs/rzn_cluster"
+
+# Keywords and categories for crates.io discovery
 keywords = ["clustering", "dimensionality-reduction", "umap", "machine-learning", "data-science"]
 categories = ["algorithms", "mathematics", "science"]
+
+# Additional metadata
+exclude = [
+    "examples/output/*",
+    ".gitignore",
+    ".github/*"
+]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -52,6 +68,7 @@ knn_classifier = "0.1"
 [features]
 default = []
 accelerate = ["blas-src", "ndarray/blas"]
+macos-accelerate = ["accelerate"]  # Alias for better clarity
 
 [[example]]
 name = "hdbscan_demo"
