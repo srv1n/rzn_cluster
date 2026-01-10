@@ -1,5 +1,9 @@
-use rzn_cluster::clustering::{hdbscan_clustering, gmm_clustering, kmeans_clustering, group_by_cluster};
-use rzn_cluster::dimensionality_reduction::perform_dimension_reduction;
+use rzn_cluster::clustering::{
+    gmm_clustering, group_by_cluster, hdbscan_clustering, kmeans_clustering, ClusteringError,
+};
+use rzn_cluster::dimensionality_reduction::{
+    perform_dimension_reduction, DimensionalityReductionError,
+};
 
 #[cfg(test)]
 mod tests {
@@ -8,45 +12,38 @@ mod tests {
     #[test]
     fn test_clustering_empty_data() {
         let empty_data: Vec<Vec<f64>> = vec![];
-        
-        // Test HDBSCAN with empty data
+
         let hdbscan_result = hdbscan_clustering(&empty_data, 5, 5, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("Input data is empty"));
-        
-        // Test GMM with empty data
+        assert!(matches!(hdbscan_result, Err(ClusteringError::EmptyData)));
+
         let gmm_result = gmm_clustering(&empty_data, 2, None, None, None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("Input data is empty"));
-        
-        // Test K-means with empty data
+        assert!(matches!(gmm_result, Err(ClusteringError::EmptyData)));
+
         let kmeans_result = kmeans_clustering(&empty_data, 2, None, None, None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("Input data is empty"));
+        assert!(matches!(kmeans_result, Err(ClusteringError::EmptyData)));
     }
 
     #[test]
     fn test_clustering_inconsistent_columns() {
-        let inconsistent_data = vec![
-            vec![1.0, 2.0, 3.0],
-            vec![4.0, 5.0],  // Different number of columns
-            vec![7.0, 8.0, 9.0],
-        ];
-        
-        // Test HDBSCAN with inconsistent data
+        let inconsistent_data = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0], vec![7.0, 8.0, 9.0]];
+
         let hdbscan_result = hdbscan_clustering(&inconsistent_data, 2, 2, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("Inconsistent number of columns"));
-        
-        // Test GMM with inconsistent data
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InconsistentDimensions { .. })
+        ));
+
         let gmm_result = gmm_clustering(&inconsistent_data, 2, None, None, None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("Inconsistent number of columns"));
-        
-        // Test K-means with inconsistent data
+        assert!(matches!(
+            gmm_result,
+            Err(ClusteringError::InconsistentDimensions { .. })
+        ));
+
         let kmeans_result = kmeans_clustering(&inconsistent_data, 2, None, None, None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("Inconsistent number of columns"));
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::InconsistentDimensions { .. })
+        ));
     }
 
     #[test]
@@ -57,118 +54,122 @@ mod tests {
             vec![5.0, 6.0],
             vec![7.0, 8.0],
         ];
-        
-        // Test HDBSCAN with invalid min_cluster_size
+
         let hdbscan_result = hdbscan_clustering(&valid_data, 1, 2, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("min_cluster_size must be at least 2"));
-        
-        // Test HDBSCAN with invalid min_samples
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let hdbscan_result = hdbscan_clustering(&valid_data, 2, 0, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("min_samples must be at least 1"));
-        
-        // Test HDBSCAN with min_samples > data points
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let hdbscan_result = hdbscan_clustering(&valid_data, 2, 10, None, None);
-        assert!(hdbscan_result.is_err());
-        let error_msg = hdbscan_result.unwrap_err().to_string();
-        assert!(error_msg.contains("min_samples") && error_msg.contains("cannot be greater than the number of data points"));
-        
-        // Test HDBSCAN with negative epsilon
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InvalidConfiguration(_))
+        ));
+
         let hdbscan_result = hdbscan_clustering(&valid_data, 2, 2, Some(-0.1), None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("epsilon must be non-negative"));
-        
-        // Test HDBSCAN with non-positive alpha
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let hdbscan_result = hdbscan_clustering(&valid_data, 2, 2, None, Some(0.0));
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("alpha must be positive"));
-        
-        // Test GMM with 0 clusters
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let gmm_result = gmm_clustering(&valid_data, 0, None, None, None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("n_clusters must be greater than 0"));
-        
-        // Test GMM with more clusters than data points
+        assert!(matches!(
+            gmm_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let gmm_result = gmm_clustering(&valid_data, 10, None, None, None);
-        assert!(gmm_result.is_err());
-        let error_msg = gmm_result.unwrap_err().to_string();
-        assert!(error_msg.contains("n_clusters") && error_msg.contains("cannot be greater than the number of data points"));
-        
-        // Test GMM with 0 runs
+        assert!(matches!(
+            gmm_result,
+            Err(ClusteringError::InvalidConfiguration(_))
+        ));
+
         let gmm_result = gmm_clustering(&valid_data, 2, Some(0), None, None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("n_runs must be greater than 0"));
-        
-        // Test GMM with non-positive tolerance
+        assert!(matches!(
+            gmm_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let gmm_result = gmm_clustering(&valid_data, 2, None, Some(0.0), None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("tolerance must be positive"));
-        
-        // Test K-means with 0 clusters
+        assert!(matches!(
+            gmm_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let kmeans_result = kmeans_clustering(&valid_data, 0, None, None, None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("n_clusters must be greater than 0"));
-        
-        // Test K-means with more clusters than data points
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let kmeans_result = kmeans_clustering(&valid_data, 10, None, None, None);
-        assert!(kmeans_result.is_err());
-        let error_msg = kmeans_result.unwrap_err().to_string();
-        assert!(error_msg.contains("n_clusters") && error_msg.contains("cannot be greater than the number of data points"));
-        
-        // Test K-means with 0 iterations
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::InvalidConfiguration(_))
+        ));
+
         let kmeans_result = kmeans_clustering(&valid_data, 2, Some(0), None, None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("max_iterations must be greater than 0"));
-        
-        // Test K-means with non-positive tolerance
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
+
         let kmeans_result = kmeans_clustering(&valid_data, 2, None, Some(0.0), None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("tolerance must be positive"));
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::InvalidParameter(_))
+        ));
     }
 
     #[test]
     fn test_clustering_nan_infinity_values() {
-        let data_with_nan = vec![
-            vec![1.0, 2.0],
-            vec![f64::NAN, 4.0],
-            vec![5.0, 6.0],
-        ];
-        
-        let data_with_infinity = vec![
-            vec![1.0, 2.0],
-            vec![3.0, f64::INFINITY],
-            vec![5.0, 6.0],
-        ];
-        
-        // Test HDBSCAN with NaN
+        let data_with_nan = vec![vec![1.0, 2.0], vec![f64::NAN, 4.0], vec![5.0, 6.0]];
+        let data_with_infinity = vec![vec![1.0, 2.0], vec![3.0, f64::INFINITY], vec![5.0, 6.0]];
+
         let hdbscan_result = hdbscan_clustering(&data_with_nan, 2, 2, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("Invalid value (NaN or infinite)"));
-        
-        // Test HDBSCAN with infinity
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::NonFinite { .. })
+        ));
+
         let hdbscan_result = hdbscan_clustering(&data_with_infinity, 2, 2, None, None);
-        assert!(hdbscan_result.is_err());
-        assert!(hdbscan_result.unwrap_err().to_string().contains("Invalid value (NaN or infinite)"));
-        
-        // Test GMM with NaN
+        assert!(matches!(
+            hdbscan_result,
+            Err(ClusteringError::NonFinite { .. })
+        ));
+
         let gmm_result = gmm_clustering(&data_with_nan, 2, None, None, None);
-        assert!(gmm_result.is_err());
-        assert!(gmm_result.unwrap_err().to_string().contains("Invalid value (NaN or infinite)"));
-        
-        // Test K-means with infinity
+        assert!(matches!(gmm_result, Err(ClusteringError::NonFinite { .. })));
+
         let kmeans_result = kmeans_clustering(&data_with_infinity, 2, None, None, None);
-        assert!(kmeans_result.is_err());
-        assert!(kmeans_result.unwrap_err().to_string().contains("Invalid value (NaN or infinite)"));
+        assert!(matches!(
+            kmeans_result,
+            Err(ClusteringError::NonFinite { .. })
+        ));
     }
 
     #[test]
     fn test_dimension_reduction_empty_data() {
         let empty_data: Vec<Vec<f64>> = vec![];
-        
+
         let result = perform_dimension_reduction(&empty_data, 2, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Input data is empty"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::EmptyData)
+        ));
     }
 
     #[test]
@@ -178,17 +179,18 @@ mod tests {
             vec![4.0, 5.0, 6.0],
             vec![7.0, 8.0, 9.0],
         ];
-        
-        // Test with output_dim = 0
+
         let result = perform_dimension_reduction(&data, 0, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("output_dim must be greater than 0"));
-        
-        // Test with output_dim > input dimensions
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InvalidParameter(_))
+        ));
+
         let result = perform_dimension_reduction(&data, 5, None);
-        assert!(result.is_err());
-        let error_msg = result.unwrap_err().to_string();
-        assert!(error_msg.contains("output_dim") && error_msg.contains("cannot be greater than input dimensions"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InvalidParameter(_))
+        ));
     }
 
     #[test]
@@ -198,40 +200,40 @@ mod tests {
             vec![4.0, 5.0, 6.0],
             vec![7.0, 8.0, 9.0],
         ];
-        
-        // Test with sample_size = 0
+
         let result = perform_dimension_reduction(&data, 2, Some(0));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("sample_size must be greater than 0"));
-        
-        // Test with sample_size = 1
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InvalidParameter(_))
+        ));
+
         let result = perform_dimension_reduction(&data, 2, Some(1));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("sample_size must be at least 2"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InvalidParameter(_))
+        ));
     }
 
     #[test]
     fn test_dimension_reduction_insufficient_data() {
-        let data = vec![
-            vec![1.0, 2.0, 3.0],  // Only one data point
-        ];
-        
+        let data = vec![vec![1.0, 2.0, 3.0]];
+
         let result = perform_dimension_reduction(&data, 2, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Need at least 2 data points"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InvalidParameter(_))
+        ));
     }
 
     #[test]
     fn test_dimension_reduction_inconsistent_columns() {
-        let data = vec![
-            vec![1.0, 2.0, 3.0],
-            vec![4.0, 5.0],  // Different number of columns
-            vec![7.0, 8.0, 9.0],
-        ];
-        
+        let data = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0], vec![7.0, 8.0, 9.0]];
+
         let result = perform_dimension_reduction(&data, 2, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Inconsistent number of columns"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::InconsistentDimensions { .. })
+        ));
     }
 
     #[test]
@@ -241,52 +243,49 @@ mod tests {
             vec![4.0, f64::NAN, 6.0],
             vec![7.0, 8.0, 9.0],
         ];
-        
+
         let result = perform_dimension_reduction(&data, 2, None);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Invalid value (NaN or infinite)"));
+        assert!(matches!(
+            result,
+            Err(DimensionalityReductionError::NonFinite { .. })
+        ));
     }
 
     #[test]
     fn test_group_by_cluster_empty_inputs() {
-        let empty_assignments: Vec<usize> = vec![];
+        let empty_assignments: Vec<Option<usize>> = vec![];
         let empty_items: Vec<&str> = vec![];
         let items = vec!["a", "b", "c"];
-        let assignments = vec![0, 1, 0];
-        
-        // Test with empty assignments
+        let assignments = vec![Some(0), Some(1), Some(0)];
+
         let result = group_by_cluster(&empty_assignments, &items);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("cluster_assignments is empty"));
-        
-        // Test with empty items
+        assert!(matches!(result, Err(ClusteringError::InvalidParameter(_))));
+
         let result = group_by_cluster(&assignments, &empty_items);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("items is empty"));
+        assert!(matches!(result, Err(ClusteringError::InvalidParameter(_))));
     }
 
     #[test]
     fn test_group_by_cluster_length_mismatch() {
-        let assignments = vec![0, 1, 0];
-        let items = vec!["a", "b"];  // Length mismatch
-        
+        let assignments = vec![Some(0), Some(1), Some(0)];
+        let items = vec!["a", "b"];
+
         let result = group_by_cluster(&assignments, &items);
-        assert!(result.is_err());
-        let error_msg = result.unwrap_err().to_string();
-        assert!(error_msg.contains("cluster_assignments length") && error_msg.contains("does not match items length"));
+        assert!(matches!(result, Err(ClusteringError::InvalidParameter(_))));
     }
 
     #[test]
     fn test_group_by_cluster_valid_input() {
-        let assignments = vec![0, 1, 0, 2, 1];
+        let assignments = vec![Some(0), Some(1), Some(0), None, Some(1)];
         let items = vec!["a", "b", "c", "d", "e"];
-        
+
         let result = group_by_cluster(&assignments, &items);
         assert!(result.is_ok());
-        
-        let grouped = result.unwrap();
-        assert_eq!(grouped.get(&0).unwrap(), &vec!["a", "c"]);
-        assert_eq!(grouped.get(&1).unwrap(), &vec!["b", "e"]);
-        assert_eq!(grouped.get(&2).unwrap(), &vec!["d"]);
+
+        if let Ok(grouped) = result {
+            assert_eq!(grouped.clusters.get(&0), Some(&vec!["a", "c"]));
+            assert_eq!(grouped.clusters.get(&1), Some(&vec!["b", "e"]));
+            assert_eq!(grouped.outliers, vec!["d"]);
+        }
     }
 }

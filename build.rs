@@ -1,9 +1,7 @@
-#[cfg(feature = "accelerate")]
 fn main() {
-    println!("cargo:rustc-link-lib=framework=Accelerate");
-}
-
-#[cfg(not(any(feature = "accelerate")))]
-fn main() {
-    println!("cargo:rustc-link-lib=framework=Accelerate");
+    // On macOS, many BLAS/LAPACK builds rely on Apple's Accelerate framework.
+    // On other platforms this framework does not exist.
+    if cfg!(target_os = "macos") {
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+    }
 }

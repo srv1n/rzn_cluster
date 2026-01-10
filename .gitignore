@@ -1,5 +1,6 @@
 /target
 data/
+examples/output/
 *.png
 *.bak
 .DS_Store

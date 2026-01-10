@@ -23,30 +23,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (n_points, n_dims) in test_sizes {
         println!("Testing with {} points, {} dimensions", n_points, n_dims);
-        
+
         let data = generate_test_data(n_points, n_dims);
-        
+
         // Test KMeans clustering
         let start = Instant::now();
         let result = kmeans_clustering(&data, 5, None, None, None)?;
         let kmeans_time = start.elapsed();
         println!("  KMeans clustering: {:?}", kmeans_time);
         println!("    Found {} clusters", result.clusters.len());
-        
+
         // Test HDBSCAN clustering
         let start = Instant::now();
         let result = hdbscan_clustering(&data, 5, 5, None, None)?;
         let hdbscan_time = start.elapsed();
         println!("  HDBSCAN clustering: {:?}", hdbscan_time);
-        println!("    Found {} clusters, {} outliers", result.clusters.len(), result.outliers.len());
-        
+        println!(
+            "    Found {} clusters, {} outliers",
+            result.clusters.len(),
+            result.outliers.len()
+        );
+
         // Test dimensionality reduction
         let start = Instant::now();
         let result = perform_dimension_reduction(&data, 2, Some(n_points.min(1000)))?;
         let dim_red_time = start.elapsed();
         println!("  Dimensionality reduction to 2D: {:?}", dim_red_time);
         println!("    Reduced {} points", result.embeddings.len());
-        
+
         println!();
     }
 
