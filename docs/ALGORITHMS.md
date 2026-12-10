@@ -581,3 +581,19 @@ Sampled recall on the S14 set at 100k is 0.9902 before and after (0.9994 at 1M a
 bar of `cargo test --release` passes; the bytes still do not depend on the thread count (`tests/audit.rs`).
 Scratch per thread: one gathered cell (at most four times the mean cell size), one gathered block of
 1,024 rows and one output block, as spec 5.3 assumed.
+
+## S14: other changes from the parity run
+
+- **Exact HDBSCAN threshold 5,000 (was 30,000).** `HdbscanParams::exact_below` and
+  `PlanLimits::hdbscan_exact_below` default to 5,000. On S6's 5-D blobs the exact path (O(n²) Prim) took
+  1.8 times the hdbscan library at 5,000 points, 5 times at 10,000 and 18 to 22 times at 20,000 to 30,000.
+  The graph path took 0.7 to 1.4 times the library at those sizes and found the same 37 clusters
+  (`docs/PERFORMANCE.md`, S14). This supersedes the 30,000 given for rule 7 and `exact_below` above. The
+  kNN step's own `exact_below` (rule 1, 30,000) is unchanged.
+- **Planner constants.** Rule 2 uses 600 bytes per fitted row, measured. Rule 8's time estimate counts
+  the kNN step's kernel work (centroid training, assignment, the joins) at `kernel_efficiency` (0.7) of
+  the calibrated rate, plus the refinement pass, the layouts' fuzzy graph and start, the layout epochs and
+  HDBSCAN. Each term uses a constant measured at 1M (`docs/PERFORMANCE.md`, S14).
+- **Layout start.** The subspace iteration's transpose runs in 32 by 32 tiles. The 1M profile had the plain
+  loop, which writes with a stride of the block length, as most of the start's time. The values are
+  unchanged.
