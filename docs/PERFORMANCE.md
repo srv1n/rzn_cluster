@@ -289,3 +289,20 @@ Answer:
   for 2.5 times the time, with no change in topic accuracy. The default stays `umap-learn`'s (200 above
   10,000 nodes) because the time already reaches the kNN step's; whether the extra 0.013 is worth it is a
   question for the evals on the owner's data (E1/E3), not settled here.
+
+## S7: HDBSCAN graph path
+
+M1 Pro, 10 Dec 2026, 8 threads, branch `clu-s7`, rustc 1.100.0, release profile; load average noted per row
+(other projects' jobs). Wall times.
+
+| Points | Load | Exact path | Graph path (kNN of the points included) | Result |
+|---|---|---|---|---|
+| Parenting 5-D layout, 160,837 nodes, `min_cluster_size` 10 | 15 to 25 | 39.3 s | 1.2 s (98 pieces joined) | ARI 0.9996, weight ratio 1.000367 |
+| Parenting 2-D map, 160,837 nodes | 15 to 25 | 33.4 s | 1.6 s (16 pieces) | ARI 0.9999, weight ratio 1.000104 |
+| Parenting 5-D, `min_cluster_size` 25 / 50 / 100 (k 50 / 100 / 200) | 30 to 40 | | 4.7 to 5.5 s / 13.8 to 22.8 s / 45.8 to 54.2 s | |
+| 1,000,000 x 5, mixture of 2,000 Gaussians, defaults | 25 to 35 | | 19.9 s, of which the kNN graph (k 20) 14.9 s; 1,483 pieces joined | 1,965 clusters, peak RSS 1.0 GB for the test |
+
+Commands: `clustering_space` and `graph_timing` in `tests/hdbscan_graph.rs` (`--ignored --nocapture`). The
+kNN of the points dominates; at large `min_cluster_size` its refinement pass (quadratic in k per row) is most
+of the time. Spec 5.2's interim rule (at 1M no HDBSCAN stage longer than the kNN step): the whole graph path
+at 1M by 5 took 19.9 s against 578 s for the raw 1M by 768 kNN graph in S3 (both under load).

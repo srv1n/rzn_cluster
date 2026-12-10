@@ -7,7 +7,7 @@
 mod common;
 use common::{Gen, ari, ids};
 use rzn_cluster::{
-    Clustering, Control, Error, HdbscanParams, Label, Metric, Progress, Selection, Stage, Vectors, hdbscan,
+    Clustering, Control, CoreWeights, Error, HdbscanParams, Label, Metric, Progress, Selection, Stage, Vectors, hdbscan,
 };
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -238,9 +238,10 @@ fn bad_input_and_parameters() {
     let mut data = [0.0f32, 0.0].repeat(10);
     data.extend([5.0f32, 5.0].repeat(10));
     let v = Vectors::new(&data, 2, Metric::Euclidean).unwrap();
-    let c = hdbscan(&v, &HdbscanParams { min_cluster_size: 5, ..Default::default() }, &ctl).unwrap();
+    let p = HdbscanParams { min_cluster_size: 5, core_weights: CoreWeights::All, ..Default::default() };
+    let c = hdbscan(&v, &p, &ctl).unwrap();
     assert_eq!(c.labels.len(), 20);
-    // Each group of 10 copies has core distance 0 at min_samples 5: two clusters of 10.
+    // Under `All`, each group of 10 copies has core distance 0 at min_samples 5: two clusters of 10.
     assert_eq!(c.labels.n_clusters(), 2);
     assert_eq!(c.labels.members(0), (0..10).collect::<Vec<u32>>().as_slice());
     // Any parameter at its extreme on a normal input: no panic.

@@ -35,17 +35,20 @@ fn canonical(labels: impl IntoIterator<Item = Option<u32>>) -> Vec<u32> {
         .collect()
 }
 
+/// The settings of the duplicate-weight bar, under [`CoreWeights::All`], the rule it is about.
 fn settings() -> Vec<HdbscanParams> {
+    let all = CoreWeights::All;
     vec![
-        HdbscanParams::default(),
-        HdbscanParams { min_cluster_size: 25, min_samples: Some(5), ..Default::default() },
-        HdbscanParams { selection: Selection::Leaf, ..Default::default() },
+        HdbscanParams { core_weights: all, ..Default::default() },
+        HdbscanParams { min_cluster_size: 25, min_samples: Some(5), core_weights: all, ..Default::default() },
+        HdbscanParams { selection: Selection::Leaf, core_weights: all, ..Default::default() },
     ]
 }
 
-/// Spec 6.2, duplicate weights: exact HDBSCAN on collapsed rows with weights gives identical labels for
-/// every row to exact HDBSCAN on the uncollapsed rows. About 15% of the rows get 1 to 3 extra copies, and
-/// every 150th row gets 11 (so its core distance is 0 at `min_samples` 10 and 5).
+/// Spec 6.2, duplicate weights: exact HDBSCAN on collapsed rows with weights under [`CoreWeights::All`]
+/// gives identical labels for every row to exact HDBSCAN on the uncollapsed rows. About 15% of the rows
+/// get 1 to 3 extra copies, and every 150th row gets 11 (so its core distance is 0 at `min_samples` 10
+/// and 5).
 #[test]
 fn duplicate_weights_match_uncollapsed_rows() {
     for name in ["blobs", "moons", "digits2", "digits5"] {
@@ -114,7 +117,7 @@ fn hierarchy_independent_of_edge_order_and_tree() {
     let p = HdbscanParams { min_cluster_size: 8, ..Default::default() };
     let control = Control::default();
     let tracker = control.tracker(crate::control::Stage::SpanningTree, 1);
-    let core = mst::core_distances(x, d, Metric::Euclidean, &w, 8, &tracker).unwrap();
+    let core = mst::core_distances(x, d, Metric::Euclidean, &w, CoreWeights::All, 8, &tracker).unwrap();
     let tree_edges = mst::prim(x, d, Metric::Euclidean, &core, &tracker).unwrap();
     let base = clusters_from_edges(&w, &core, tree_edges.clone(), 8, p.selection, &Control::default()).unwrap();
     assert!(base.persistence.len() >= 2);

@@ -164,3 +164,136 @@ machine (no network download was made), so the second public data set is scikit-
 cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
 `sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
 15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
+
+## S7: HDBSCAN graph path and the clustering space (`hdbscan/`, spec 2.6, questions 9.2 and 9.4)
+
+### Graph path
+
+- `HdbscanParams::path`: `Auto` (default) clusters exactly up to `exact_below` kept rows (default 30,000,
+  planner rule 7) and over a kNN graph above; `Exact` and `Graph` force one. `graph_neighbors` (default 2 times
+  `min_samples`, at least `min_samples - 1`) and `graph_knn` (default `Auto`: the kNN step's own exact or
+  partitioned choice) set the graph.
+- Steps (`graph.rs`): `knn_graph` of the points; core distance of each node from its sorted list
+  (`mst::core_of`, weighted); mutual-reachability weight `max(core a, core b, d)` on every kNN edge; Kruskal
+  (sort by (weight, a, b), union-find); the tree goes to the S6 code (`tree::clusters_from_edges`) unchanged.
+  Same bytes at 1 and 8 threads (tested with the partitioned kNN).
+- **Pieces are joined at their exact distance, not at infinite distance (a change from spec 2.6).** Spec 2.6
+  joined the pieces a kNN graph leaves apart at infinite distance, on the reasoning that this only changes
+  merges farther apart than every kNN edge. Measured, it changes the selection: a piece joined at infinity is
+  a child of the root born at density 0, so its stability gains its size times the density at which exact
+  HDBSCAN would have joined it, and excess of mass keeps the whole piece instead of the clusters inside it.
+  On the 30,000-point 5-D mixture (2 pieces at every k from 10 to 40) it gave 2 clusters against the exact
+  path's 38, ARI 0.005; on digits 2-D (`min_cluster_size` 25, `min_samples` 5) ARI 0.9475. More neighbours
+  do not help (the pieces are real gaps), so the bar failed at up to 4 times `min_samples` neighbours.
+  `join_experiment` (`src/hdbscan/graph_tests.rs`) compared three joins on every fixture: at infinity
+  (spec), at the true nearest cross-piece edges (the kNN edges plus the exact tree), and every piece at the
+  forest's largest edge (a cheap guess). Only the true edges gave ARI 1.0000 everywhere; the guess gave 0.83
+  on digits 2-D. So `join.rs` finds them: Boruvka's algorithm over pieces, each round taking every piece's
+  lightest mutual-reachability edge to any other piece, found by a branch-and-bound nearest-neighbour search
+  in a k-d tree (leaves of 16, split at the median of the widest axis) that skips subtrees lying wholly in
+  the searching node's piece and subtrees whose box, or smallest core distance, is already farther than the
+  piece's best edge. The edges are exact, so with an exact kNN graph only edges inside a piece can differ
+  from the exact tree. About 270 lines; it runs only when the graph has more than one piece; in high
+  dimensions the box bound prunes little and the search approaches all pairs per round. This is the
+  cuSLINK cross-component search the spec set aside as "more code"; the spec's other fallback, dual-tree
+  Boruvka over the whole input, was not needed because the kNN edges inside pieces already meet the bar.
+- **Bar (spec 6.2)**, `graph_path_bar` in `src/hdbscan/graph_tests.rs` (`cargo test --release`), at the default
+  2 times `min_samples` neighbours, with both the exact and the partitioned kNN graph, three settings each
+  (defaults; `min_cluster_size` 25 with `min_samples` 5; leaf), on blobs (2,200), moons (1,600), digits
+  2-D and 5-D (1,797), a 30,000-point 5-D mixture of 40 Gaussians and a 20,000-point 5-D layout (`min_dist`
+  0) of a 32-D mixture of 40 topics: worst ARI against the exact path **0.9998** (mixture, `min_samples` 5),
+  every other run 1.0000; worst spanning-tree weight **1.000153** times exact (digits 2-D). Pieces joined:
+  1 (blobs, moons), 11 to 16 (digits), 2 (mixture), 40 (layout). The same through the public function on the
+  four S6 fixtures: `graph_path_matches_exact` in `tests/hdbscan_graph.rs`.
+- **Neighbour count** (`neighbor_sweep`, exact kNN, worst over the fixtures and settings above):
+
+  | Neighbours | Worst ARI | Worst weight ratio |
+  |---|---|---|
+  | 1 times `min_samples` | 0.9762 (digits 2-D leaf) | 1.00090 |
+  | **2 times (default)** | **0.9998** | **1.00015** |
+  | 3 times | 1.0000 | 1.00000 |
+  | 4 times | 1.0000 | 1.00000 |
+
+- **On real data**: the parenting questions' 5-D layout (160,837 nodes, below) clustered both ways at
+  defaults (`CoreWeights::All`): exact 39.3 s, graph path 1.2 s (both under load 15 to 40); 1,912 clusters
+  each, noise 60,952 against 60,932 rows, **ARI 0.9996, weight ratio 1.000367**; its 20-NN graph had 98
+  pieces. The 2-D map: exact 33.4 s, 1,535 clusters each, ARI 0.9999, weight ratio 1.000104 (16 pieces).
+- Cost: the layout kNN dominates. Neighbours scale with `min_samples`, and the kNN step's refinement pass
+  (S3) is quadratic in k per row, so on the 160,837-node layout the whole call took 1.2 to 2.4 s at
+  `min_cluster_size` 10 (k = 20), about 5 s at 25, 14 to 23 s at 50 and 46 to 54 s at 100 (k = 200).
+
+### Duplicate weights in core distances (`CoreWeights`)
+
+S6 left one question open: a node with at least `min_samples` copies has core distance 0, so its cluster has
+infinite stability and excess of mass breaks up every cluster above it. Three rules, all with cluster sizes
+and stability counting every row:
+
+- `All`: copies count in every core distance, the node's own included. Equal to exact HDBSCAN on the
+  uncollapsed rows (the duplicate-weight bar of 6.2 tests this rule explicitly).
+- `OwnOnce` (**default**): a node's own copies count as one row for its own core distance; its neighbours'
+  copies count in full.
+- `Distinct`: no copies count in core distances (density over distinct points).
+
+| Data | `All` | `OwnOnce` | `Distinct` |
+|---|---|---|---|
+| blobs + 11 copies of every 150th row (2,365 rows; 7 clusters, 132 noise without copies) | 24 clusters, 1,557 noise, ARI 0.105 against no copies | 7 clusters, 144 noise, ARI 0.9998 | 7, 143, ARI 1.0000 |
+| Parenting 5-D, EOM, mean of 3 seeds | 1,918 clusters, noise 37.9%, seed ARI 0.621 (0.947 without noise) | 1,890, 37.5%, 0.622 (0.945) | 1,873, 37.1%, 0.624 (0.939) |
+| Parenting 2-D, EOM, mean of 3 seeds | 1,587, 35.5%, 0.247 (0.769) | 1,558, 35.2%, 0.244 (0.770) | 1,543, 35.0%, 0.251 (0.803) |
+
+On the parenting vectors 1,814 rows collapse onto 1,045 nodes, the heaviest of weight 48 (the 137 copies of
+one title are not all byte-identical vectors), and only 13 nodes reach `min_samples` 10, so the rule moves
+1.5% of the clusters and 0.4 points of noise; on the blobs case it decides whether the clustering survives.
+`OwnOnce` is the default: it removes the infinite-stability spike (a repeated row is as dense as its
+surroundings) while the copies still weigh as neighbours in other rows' density and in cluster sizes, which
+`Distinct` drops; the two are within seed noise of each other on the parenting runs. Consequence: a group of
+identical rows with no other neighbours is not a cluster by itself under `OwnOnce` (it is under `All`), and
+the result no longer equals HDBSCAN on the uncollapsed rows; callers who need that set `All`.
+
+### The clustering space (question 9.2): 5-D layout against the 2-D map
+
+Data: the parenting questions, 162,651 by 768, EmbeddingGemma 2, cosine (private; only aggregates here).
+Pipeline: `knn_graph` (defaults, k 15, partitioned; one graph with seed 0, 20.8 s) then `layout` with seed 0,
+1 or 2 into either a 5-D layout with `min_dist` 0 or the 2-D map with defaults (`min_dist` 0.1), then
+`hdbscan` on the layout's points (graph path, `min_cluster_size` 10). Seed ARI is `compare` between each pair
+of seeds (three pairs), noise as one class and then over rows clustered in both. Input-space neighbour
+agreement: of the clustered rows' 15 nearest neighbours in the original 768-D space, the share in the same
+cluster (a check against the vectors themselves, independent of the space clustered). Command:
+`RZN_S7_DATA=<questions.f32> cargo test --release --test hdbscan_graph -- --ignored --nocapture
+clustering_space` (10 Dec 2026, M1 Pro, load 6 to 40).
+
+| `OwnOnce`, `min_cluster_size` 10 | Clusters (3 seeds) | Noise | Largest cluster | Neighbour agreement | Seed ARI | Seed ARI without noise |
+|---|---|---|---|---|---|---|
+| **5-D, `min_dist` 0, EOM** | 1,883 / 1,889 / 1,899 | 37.0 / 37.6 / 37.9% | 1.1% | 0.714 / 0.710 / 0.709 | **0.613 / 0.631 / 0.621** | **0.934 / 0.950 / 0.952** |
+| 5-D, leaf | 2,392 / 2,376 / 2,379 | 54.0 / 54.1 / 54.3% | 0.2% | 0.596 / 0.593 / 0.590 | 0.576 / 0.571 / 0.582 | 0.962 / 0.964 / 0.961 |
+| 2-D, `min_dist` 0.1, EOM | 1,501 / 1,596 / 1,576 | 33.4 / 36.4 / 35.8% | 2.1% | 0.662 / 0.637 / 0.639 | 0.240 / 0.242 / 0.251 | 0.787 / 0.744 / 0.779 |
+| 2-D, leaf | 2,324 / 2,350 / 2,342 | 58.5 / 59.2 / 59.0% | 0.1% | 0.409 / 0.405 / 0.407 | 0.225 / 0.226 / 0.223 | 0.810 / 0.819 / 0.817 |
+
+**Default: the 5-D layout with `min_dist` 0** (spec 2.6 as written; the 2-D map stays for display). Clustering
+the 2-D map is two and a half times less reproducible across seeds (ARI 0.24 against 0.62; 0.74 to 0.79
+against 0.93 to 0.95 on rows clustered in both runs) and agrees less with the original vectors (0.64 to 0.66
+against 0.71). It has about 2 points less noise and about 330 fewer clusters, with a largest cluster twice as
+big: the map's tearing and merging decides which rows group, and it does so differently each seed. The 5-D
+layout's 20-NN graph has 92 to 98 pieces, the map's 16 to 27; the graph path joins them exactly (above).
+
+### Excess of mass or leaf, and `min_cluster_size` (question 9.4)
+
+Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
+
+| `min_cluster_size` | EOM clusters | EOM noise | EOM seed ARI (without noise) | Leaf clusters | Leaf noise | Leaf seed ARI (without noise) | Agreement EOM / leaf |
+|---|---|---|---|---|---|---|---|
+| 10 | 1,883 to 1,899 | 37.0 to 37.9% | 0.61 to 0.63 (0.93 to 0.95) | 2,376 to 2,392 | 54.0 to 54.3% | 0.57 to 0.58 (0.96) | 0.71 / 0.59 |
+| 25 | 739 to 759 | 29.7 to 31.3% | 0.69 to 0.72 (0.97 to 0.99) | 958 to 975 | 52.0 to 52.5% | 0.69 (0.98) | 0.81 / 0.72 |
+| 50 | 381 to 405 | 29.9 to 33.9% | 0.70 to 0.79 (0.90 to 0.98) | 495 to 503 | 50.3 to 53.1% | 0.74 to 0.76 (0.98) | 0.83 / 0.77 |
+| 100 | 194 to 204 | 32.4 to 34.0% | 0.76 to 0.82 (0.90 to 0.97) | 257 to 259 | 51.6 to 52.2% | 0.78 to 0.81 (0.99) | 0.85 / 0.79 |
+
+- "Hundreds of small clusters" needs no special selection: excess of mass at `min_cluster_size` 10 already
+  gives about 1,900 clusters on 160,837 rows. The count follows `min_cluster_size` closely: rows per cluster
+  are 8.0 to 8.6 times `min_cluster_size` at every setting (85, 214, 412, 804), so a caller who wants about m
+  clusters from n rows can set `min_cluster_size` near n / (8 m); a rule like this belongs in the planner
+  (S13) and should be re-measured on the other corpora (E-evals) before it is fixed.
+- Leaf selection gives 25 to 30% more clusters but leaves half of the rows as noise at every size, and
+  agrees less with the original vectors; its clustered rows are slightly more reproducible. **Excess of mass
+  stays the default.**
+- Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
+  noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
+  tree from these clusters; whether it should scale with n is left to the planner with the rule above.
