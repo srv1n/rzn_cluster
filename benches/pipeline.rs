@@ -360,7 +360,7 @@ fn hdbscan_file(path: &str, which: &str, mcs: usize) {
     };
     for run in 0..2 {
         let l = load();
-        let p = HdbscanParams { min_cluster_size: mcs, path: path_kind, ..Default::default() };
+        let p = HdbscanParams { min_cluster_size: Some(mcs), path: path_kind, ..Default::default() };
         let base = reset_peak();
         let t = Instant::now();
         let cl = hdbscan(&v, &p, &Control::default()).unwrap();

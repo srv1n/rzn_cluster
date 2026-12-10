@@ -273,12 +273,13 @@ fn sums(v: &Vectors, ids: &[u32], w: &[f64], labels: &[u32], k: usize) -> Result
             let (lo, hi) = (s * DIM_SLICE, ((s + 1) * DIM_SLICE).min(d));
             let width = hi - lo;
             let mut acc = vec![0f64; k * width];
+            let mut buf = Vec::new();
             for (i, &id) in ids.iter().enumerate() {
-                let (row, scale) = v.node_row(id as usize);
+                let (part, scale) = v.node_part(id as usize, lo, hi, &mut buf);
                 let l = labels[i] as usize;
                 let wt = w[i];
                 let dst = &mut acc[l * width..(l + 1) * width];
-                for (a, &x) in dst.iter_mut().zip(&row[lo..hi]) {
+                for (a, &x) in dst.iter_mut().zip(part) {
                     *a += wt * (x * scale) as f64;
                 }
             }
@@ -360,10 +361,11 @@ fn mean_variance(v: &Vectors, ids: &[u32], w: &[f64]) -> Result<f64> {
         .par_chunks(BLOCK)
         .zip(w.par_chunks(BLOCK))
         .map(|(blk, wb)| {
+            let mut buf = Vec::new();
             blk.iter()
                 .zip(wb)
                 .map(|(&id, &wt)| {
-                    let (row, scale) = v.node_row(id as usize);
+                    let (row, scale) = v.node_row(id as usize, &mut buf);
                     wt * row.iter().map(|&x| ((x * scale) as f64).powi(2)).sum::<f64>()
                 })
                 .sum::<f64>()

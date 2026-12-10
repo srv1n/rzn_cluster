@@ -1,6 +1,7 @@
 //! Placing new rows on a fitted map, and when to rebuild it (spec 2.13).
 //!
-//! Per new row, after the input guards and the model's reduction:
+//! Per new row, after the input guards and the model's reduction (an int8 model quantises new rows with
+//! the scales it stored at fit time, ruling R14):
 //!
 //! 1. **Neighbours** among the fitted rows ([`search`]): the `probes + 1` cells nearest by centroid,
 //!    searched exactly, or all fitted rows when the model has no cells. New rows are never neighbours of
@@ -25,7 +26,7 @@
 mod model;
 mod search;
 
-pub use model::{MapModel, ModelParams, ModelParts, ModelSetup, NOISE_NODE};
+pub use model::{MODEL_FORMAT_VERSION, MapModel, ModelParams, ModelParts, ModelSetup, NOISE_NODE};
 
 use crate::control::{Control, Stage};
 use crate::data::{EXCLUDED, Labels, NOISE, Vectors};
@@ -34,7 +35,7 @@ use crate::guard::{InputReport, Reason, ReasonCounts};
 use crate::layout::Layout;
 use crate::layout::fuzzy::{self, FuzzyGraph};
 use crate::layout::optimize::{self, Problem, Schedule};
-use crate::reduce::{Reduction, reduce};
+use crate::reduce::{Reduction, quantise, reduce};
 use crate::rng::mix;
 use search::Fitted;
 
@@ -237,11 +238,13 @@ pub(crate) fn merged_report(raw: &InputReport, work: &InputReport) -> InputRepor
 
 /// Places the rows of `new` on the map of `model` (spec 2.13).
 ///
-/// `fitted` are the fit's working vectors (after its reduction), the same rows the model was built from;
-/// `new` are rows at the model's input dimension, which go through the model's reduction here. Rows the
+/// `fitted` are the fit's working vectors (after its reduction), the same rows the model was built from
+/// (for an int8 model, the int8 copy with the model's scales: [`crate::quantise`] with
+/// [`MapModel::int8_scales`] rebuilds it from the raw fitted rows); `new` are rows at the model's input
+/// dimension, which go through the model's reduction here (int8: quantised with the stored scales). Rows the
 /// guards exclude get NaN coordinates and `Label::Excluded`; bad rows never fail the call. Fails with
 /// [`Error::ModelMismatch`] when the metric or a dimension differs from the model's or `fitted` is not
-/// the model's fitted rows, [`Error::InvalidParam`] for bad parameters and [`Error::Cancelled`].
+/// the model's fitted rows (or not its int8 copy), [`Error::InvalidParam`] for bad parameters and [`Error::Cancelled`].
 ///
 /// ```
 /// use rzn_cluster::*;
@@ -251,7 +254,7 @@ pub(crate) fn merged_report(raw: &InputReport, work: &InputReport) -> InputRepor
 /// let g = knn_graph(&v, &KnnParams { k: 5, ..Default::default() }, &c).unwrap();
 /// let lp = LayoutParams { epochs: Some(30), ..Default::default() };
 /// let map = layout(&v, &g, &lp, &c).unwrap();
-/// let clusters = hdbscan(&v, &HdbscanParams { min_cluster_size: 5, ..Default::default() }, &c).unwrap();
+/// let clusters = hdbscan(&v, &HdbscanParams { min_cluster_size: Some(5), ..Default::default() }, &c).unwrap();
 /// let mp = ModelParams { layout: lp, ..Default::default() };
 /// let model = MapModel::new(&v, &g, &map, &clusters.labels, &clusters.strength, &mp, &c).unwrap();
 /// let new = Vectors::new(&[1.5, 2.5, 52.0, 53.0], 2, Metric::Euclidean).unwrap();
@@ -280,6 +283,14 @@ pub fn place(model: &MapModel, fitted: &Vectors, new: &Vectors, p: &PlaceParams,
             model.dim()
         ));
     }
+    let same_scales = match (model.int8_scales(), fitted.int8_scales()) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_scales {
+        return mismatch("fitted vectors are not the model's int8 working copy (scales differ)".into());
+    }
     let n_model = model.n_nodes();
     let mut kept_of_node = try_vec(n_model, 0u32)?;
     for (i, &row) in mp.node_rows.iter().enumerate() {
@@ -292,6 +303,7 @@ pub fn place(model: &MapModel, fitted: &Vectors, new: &Vectors, p: &PlaceParams,
     // The model's reduction.
     let reduced = match mp.reduction {
         Reduction::Truncate(_) if !new.is_empty() => Some(reduce(new, &mp.reduction, c)?),
+        Reduction::Int8 if !new.is_empty() => Some(quantise(new, &mp.int8_scales, c)?),
         _ => None,
     };
     let owned;
@@ -387,10 +399,11 @@ pub fn place(model: &MapModel, fitted: &Vectors, new: &Vectors, p: &PlaceParams,
                 let i = i as usize;
                 head[t * map_dim..(t + 1) * map_dim].copy_from_slice(&coords[i * map_dim..(i + 1) * map_dim]);
             }
+            let mut buf = Vec::new();
             let keys: Vec<u64> = moving
                 .iter()
                 .map(|&i| {
-                    let (row, _) = work.node_row(i as usize);
+                    let (row, _) = work.node_row(i as usize, &mut buf);
                     row_key(row)
                 })
                 .collect();

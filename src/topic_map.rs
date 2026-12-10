@@ -10,9 +10,9 @@ use crate::guard::{Degenerate, InputReport, Reason};
 use crate::hdbscan::{Clustering, HdbscanParams, hdbscan};
 use crate::knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
 use crate::layout::{Layout, LayoutParams, curve, layout};
-use crate::place::{Drift, MapModel, ModelParams, ModelParts, PlaceParams, merged_report, place};
+use crate::place::{Drift, MODEL_FORMAT_VERSION, MapModel, ModelParams, ModelParts, PlaceParams, merged_report, place};
 use crate::plan::{Budget, Hints, Machine, PLACE_CHUNK, Plan, calibrate, plan};
-use crate::reduce::{Reduction, reduce};
+use crate::reduce::{self, Reduction, reduce};
 use crate::rng::{Rng, mix};
 use crate::tree::{TopicTree, centroids, topic_tree};
 use std::sync::Mutex;
@@ -43,7 +43,8 @@ pub struct TopicMapParams<'g> {
     pub map: LayoutParams,
     /// Where HDBSCAN runs.
     pub cluster_space: ClusterSpace,
-    /// HDBSCAN. Its `path` comes from the plan (rule 7).
+    /// HDBSCAN. Its `path` comes from the plan (rule 7). Unset `min_cluster_size` and `min_samples` scale
+    /// with the fitted rows (ruling R12, [`HdbscanParams::resolve`]); values you set are used as they are.
     pub hdbscan: HdbscanParams,
     /// Node counts of the tree levels above the clusters, most first.
     pub level_sizes: Vec<usize>,
@@ -120,7 +121,8 @@ pub struct MapReport {
 pub struct TopicMap {
     /// What [`crate::place`] needs to put new rows on this map. Its fitted vectors are the working
     /// vectors of the rows marked [`Origin::Fitted`], in row order: `v` itself without a reduction or
-    /// sampling, else those rows of `v` reduced by [`crate::reduce`] with the plan's reduction.
+    /// sampling, else those rows of `v` reduced by [`crate::reduce`] with the plan's reduction (for
+    /// [`Reduction::Int8`], [`crate::quantise`] with [`MapModel::int8_scales`] gives the same codes).
     pub model: MapModel,
     /// The 2-D map; excluded rows are NaN.
     pub map: Layout,
@@ -182,7 +184,7 @@ fn validate(v: &Vectors, p: &TopicMapParams) -> Result<()> {
     if let ClusterSpace::Layout(lp) = &p.cluster_space {
         lp.validate()?;
     }
-    if p.hdbscan.min_cluster_size < 2 {
+    if p.hdbscan.min_cluster_size.is_some_and(|m| m < 2) {
         return invalid("hdbscan.min_cluster_size", "must be at least 2");
     }
     if p.hdbscan.min_samples == Some(0) {
@@ -284,7 +286,7 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
         None
     };
     let sample = if sampled { draw_sample(v, plan.fit_rows, c.seed)? } else { Vec::new() };
-    let sample_buf = if sampled { gather(v, &sample, plan.reduction, &rc)? } else { Vec::new() };
+    let sample_buf = if sampled { gather(v, &sample, plan.reduction, &rc)? } else { Work::F32(Vec::new()) };
     let owned;
     let fit_v: &Vectors = match (&reduced, sampled) {
         (Some(r), _) => {
@@ -292,8 +294,13 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
             &owned
         }
         (None, true) => {
-            let m = if let Reduction::Truncate(m) = plan.reduction { m } else { d };
-            owned = Vectors::new(&sample_buf, m, v.metric())?;
+            owned = match &sample_buf {
+                Work::F32(buf) => {
+                    let m = if let Reduction::Truncate(m) = plan.reduction { m } else { d };
+                    Vectors::new(buf, m, v.metric())?
+                }
+                Work::Int8 { codes, scales } => Vectors::from_int8(codes, scales, v.metric())?,
+            };
             &owned
         }
         (None, false) => v,
@@ -360,12 +367,12 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
         let _ps = tracing::info_span!("place_rest", rows = rest.len(), fitted = sample.len()).entered();
         let tracker = rc.tracker(Stage::Place, rest.len() as u64);
         let quiet = Control { progress: None, ..*c };
-        let mut buf = Vec::new();
+        let (mut buf, mut row) = (Vec::new(), Vec::new());
         for chunk in rest.chunks(PLACE_CHUNK) {
             rc.check()?;
             buf.clear();
             for &r in chunk {
-                buf.extend_from_slice(v.row(r as usize).unwrap_or(&[]));
+                buf.extend_from_slice(v.row_values(r as usize, &mut row));
             }
             let nv = Vectors::new(&buf, d, v.metric())?;
             let pl = place(&fit.model, fit_v, &nv, &p.place, &quiet)?;
@@ -541,24 +548,43 @@ fn draw_sample(v: &Vectors, want: usize, seed: u64) -> Result<Vec<u32>> {
     Ok(rows)
 }
 
-/// The working vectors of `rows`: their values, reduced by `r` exactly as [`crate::place`] reduces new rows.
-fn gather(v: &Vectors, rows: &[u32], r: Reduction, c: &Control) -> Result<Vec<f32>> {
+/// A sample's working vectors.
+enum Work {
+    F32(Vec<f32>),
+    /// An int8 working copy with the scales measured on the sample.
+    Int8 {
+        codes: Vec<i8>,
+        scales: Vec<f32>,
+    },
+}
+
+/// The working vectors of `rows`: their values, reduced by `r` exactly as [`crate::place`] reduces new rows
+/// (for int8: scales measured on these rows, then every row quantised with them).
+fn gather(v: &Vectors, rows: &[u32], r: Reduction, c: &Control) -> Result<Work> {
     let d = v.dim();
+    if r == Reduction::Int8 {
+        let _span = tracing::info_span!("sample", rows = rows.len(), d, int8 = true).entered();
+        let tracker = c.tracker(Stage::Reduce, 2 * rows.len() as u64);
+        let scales = reduce::int8_scales(v, Some(rows), &tracker, c)?;
+        let codes = reduce::quantise_rows(v, Some(rows), &scales, &tracker, c)?;
+        tracker.finish();
+        return Ok(Work::Int8 { codes, scales });
+    }
     let m = if let Reduction::Truncate(m) = r { m } else { d };
     let _span = tracing::info_span!("sample", rows = rows.len(), d, m).entered();
     let mut out = try_vec(0, 0f32)?;
     out.try_reserve_exact(rows.len() * m).map_err(|_| Error::Alloc { bytes: rows.len() * m * 4 })?;
     let tracker = c.tracker(Stage::Reduce, rows.len() as u64);
     let quiet = Control { progress: None, ..*c };
-    let mut buf = Vec::new();
+    let (mut buf, mut one) = (Vec::new(), Vec::new());
     for chunk in rows.chunks(PLACE_CHUNK) {
         c.check()?;
         buf.clear();
         for &row in chunk {
-            buf.extend_from_slice(v.row(row as usize).unwrap_or(&[]));
+            buf.extend_from_slice(v.row_values(row as usize, &mut one));
         }
         match r {
-            Reduction::None => out.extend_from_slice(&buf),
+            Reduction::None | Reduction::Int8 => out.extend_from_slice(&buf),
             Reduction::Truncate(_) => {
                 let cv = Vectors::new(&buf, d, v.metric())?;
                 out.extend_from_slice(reduce(&cv, &r, &quiet)?.as_slice());
@@ -567,7 +593,7 @@ fn gather(v: &Vectors, rows: &[u32], r: Reduction, c: &Control) -> Result<Vec<f3
         tracker.step(chunk.len() as u64)?;
     }
     tracker.finish();
-    Ok(out)
+    Ok(Work::F32(out))
 }
 
 /// The degenerate result: every kept row `Noise` at the origin, excluded rows NaN, an empty tree, and a
@@ -610,10 +636,12 @@ fn degenerate(
     }
     let curve = curve::fit(p.map.min_dist, p.map.spread);
     let parts = ModelParts {
+        version: MODEL_FORMAT_VERSION,
         embedder: p.embedder.clone(),
         metric: v.metric(),
         input_dim: v.dim(),
         reduction: plan.reduction,
+        int8_scales: fv.int8_scales().map(<[f32]>::to_vec).unwrap_or_default(),
         fitted_rows: fv.len(),
         node_rows: Vec::new(),
         node_weights: Vec::new(),

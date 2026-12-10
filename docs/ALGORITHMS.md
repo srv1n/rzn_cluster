@@ -157,8 +157,8 @@ count; excluded rows stay excluded and row ids are those of the original input. 
 
 ### Parameters
 
-`Reduction::None` or `Truncate(m)` with `1 <= m <= dim`. The planner chooses m (rule 4, `min_dim` 256 provisional
-until eval E1).
+`Reduction::None`, `Int8` (part P1 below) or `Truncate(m)` with `1 <= m <= dim`. The planner chooses (rule 4: int8
+first, then m not below `min_dim` 512, set by eval E1, ruling R9).
 
 ## 6. Layout (`src/layout/`, spec 2.5)
 
@@ -250,7 +250,8 @@ The exact path (formerly S6):
   distance. `mst::core_of` gives a weighted core distance from a sorted neighbour list, and `finish` maps
   node results to rows.
 - Same definitions as `sklearn.cluster.HDBSCAN`: `min_samples` counts the point itself (the `hdbscan`
-  library's value plus 1) and defaults to `min_cluster_size` (default 10); excess of mass keeps a cluster
+  library's value plus 1) and defaults to `min_cluster_size` when that is given (ruling R12 sets both defaults
+  otherwise; see Parameters); excess of mass keeps a cluster
   unless its children's summed stability is strictly larger; leaf selection takes the leaves of the
   condensed tree; the root is never selected (no `allow_single_cluster`, no `cluster_selection_epsilon`).
 - Weights: core distance is the first distance at which the cumulative weight, the node's own included,
@@ -383,10 +384,16 @@ the result no longer equals HDBSCAN on the uncollapsed rows; callers who need th
 
 ### Parameters
 
-`HdbscanParams { min_cluster_size: 10, min_samples: None (min_cluster_size), selection: ExcessOfMass, path: Auto,
+`HdbscanParams { min_cluster_size: None, min_samples: None, selection: ExcessOfMass, path: Auto,
 exact_below: 30,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
-core_weights: OwnOnce }`. The choices of the clustering space, of excess of mass, of `min_cluster_size` and of
-`CoreWeights` are measured below.
+core_weights: OwnOnce }`. Unset sizes follow ruling R12 (`HdbscanParams::resolve`): `min_cluster_size` is
+`round(n / 3,000)` clamped to 10..=100, n the clustered rows with duplicates counted (10 up to 31,499 rows, 54
+at 162,651, 100 from 298,500), and `min_samples` is 10; an explicit `min_cluster_size` with no `min_samples`
+keeps the library rule (`min_samples` = `min_cluster_size`); an explicit value always wins. In `topic_map` n
+is the fitted rows (the sample, when the plan samples). The owner's measurement behind R12: at 50 / 10 the
+crate gives 501 clusters and 30.1% noise on the 163k parenting questions, against about 550 in the Python
+pipeline at the same settings; at the old default of 10 it gave 1,871. The choices of the clustering space, of
+excess of mass, of `min_cluster_size` and of `CoreWeights` are measured below.
 
 ### Measurements
 
@@ -437,8 +444,8 @@ Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
   agrees less with the original vectors; its clustered rows are slightly more reproducible. **Excess of mass
   stays the default.**
 - Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
-  noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
-  tree from these clusters; whether it should scale with n is left to the planner with the rule above.
+  noise near 25. S7 kept 10 as the default (BERTopic's, spec 2.6); ruling R12 has since made it scale with n
+  (Parameters above).
 
 
 ## 8. Centroids and topic tree (`tree.rs`, spec 2.7)
@@ -768,14 +775,14 @@ at or below it every row is fitted even when nothing fits, and rule 6's note say
 | 1 | Supplied neighbours: `knn: None` (and no reduction or sampling: the graph fixes the rows). Else fitted rows at most `exact_below`: `Exact`, else `Partitioned` with `probes`. | 30,000 and 8 (S3) |
 | 2 | peak = working copy + `bytes_per_row` x fitted rows + cores x (gathered 1,024-row block + 4,096-row cell + one 1,024 x 4,096 output block) x 4 bytes, plus one placement chunk (32,768 rows: raw and reduced values, neighbour lists) when sampling. Working copy: the sample (fit x m x 4) when sampling; else n x m x 4 when truncating or when the input is not in RAM (`Machine::input_in_ram = false`, a memory-mapped file); else 0. Must be at most RAM less `reserve_bytes`. | 700 bytes per row, 2 GB reserve: **provisional** (S14) |
 | 3 | Full dimension when rule 2 and the budget hold. | |
-| 4 | Else the largest allowed Matryoshka size that satisfies both; the note compares the full dimension's need with the limit. | `min_dim` 256: **provisional** (E1) |
-| 6 | Above `fit_cap`: fit on `fit_cap` rows at the first size that fits; if none fits, the largest sample that fits at the smallest size (binary search, at least `k + 1`). | `fit_cap` 1,000,000: **provisional** (E3) |
+| 4 | Else the int8 working copy (part P1), then the largest allowed Matryoshka size, whichever first satisfies both (ruling R9); the note compares the full dimension's need with the limit. | `min_dim` 512 (E1, R9) |
+| 6 | Above `fit_cap`: fit on `fit_cap` rows at the first size that fits; if none fits, the candidate (int8 or a size) that allows the largest sample (binary search, at least `k + 1`). | `fit_cap` 1,000,000: **provisional** (E3) |
 | 7 | Fitted rows at most `hdbscan_exact_below`: `HdbscanPath::Exact`, else `Graph` (S7's `HdbscanPath`). | 30,000 (S6, S7) |
 | 8 | Seconds from operation counts: kNN (exact `2 f^2 m`; partitioned: training, assignment, join over `probes + 1` cells, refinement at a quarter of the kernel rate) and the layout starts at `kernel_gflops`; two layouts at `epoch_core_seconds` per node and epoch; HDBSCAN at `pair_core_seconds` per pair (exact) or `graph_row_core_seconds` per row; one pass over the input at `copy_bytes_per_second`; placing the rest (search and a third of the epochs). `None` without a kernel rate; a budget without a rate is ignored with a note. | 1e-6, 4e-9, 1e-5, 5e9: **provisional** (S14) |
 
 Every rule that fires adds a `PlanNote { rule, value, limit, text }` with the two numbers it compared, for
-example `rule 4: full dimension needs 4.0 GB, 3.0 GB available; truncated to 256, min_dim 256 (provisional
-until E1)`; a threshold at its provisional default says so in the note. With the input in RAM, truncation
+example `rule 4: full dimension needs 3.9 GB, 3.9 GB available; int8 working copy at 768 values (ruling R9),
+1.6 GB`; a threshold at its provisional default says so in the note. With the input in RAM, truncation
 costs memory (a copy where the full dimension needs none), so only time can make it worth it; with a mapped
 input it shrinks the copy. A sampled fit at full dimension needs no copy of all rows (the rest are placed
 chunk by chunk, read in row order), so above `fit_cap` the plan usually keeps full precision.
@@ -812,7 +819,8 @@ own placement `Drift`.
   the next run starts. Copying the sample reports `Reduce`, placing the rest reports `Place` in rows.
 - S7's note on the layout kNN's refinement pass (quadratic in k): left as is. `HdbscanParams` has no knob for
   the graph path's `refine`, changing it means editing `hdbscan/` and re-running the graph-path bar, and at
-  the pipeline default (`min_cluster_size` 10, k = 20) the whole call took 1.2 s on 160,837 rows in S7.
+  the S7 pipeline default (`min_cluster_size` 10, k = 20) the whole call took 1.2 s on 160,837 rows in S7
+  (ruling R12's default at that size, 54 / 10, also gives k = 20).
 
 **Control audit (spec 6.3), `tests/audit.rs`.** Every public function that takes a `Control` (k-means, both
 kNN paths and the near-duplicate repair, `reduce`, `layout` with both optimisers, both HDBSCAN paths,
@@ -895,3 +903,35 @@ Scratch per thread: one gathered cell (at most four times the mean cell size), o
 - **Layout start.** The subspace iteration's transpose runs in 32 by 32 tiles. The 1M profile had the plain
   loop, which writes with a stride of the block length, as most of the start's time. The values are
   unchanged.
+
+## P1: int8 working copy (`reduce.rs`, `data.rs`, `linalg.rs`, spec 12 rulings R9 and R14)
+
+### Paper
+
+Scalar quantisation of embeddings, as surveyed in Hugging Face's "Binary and Scalar Embedding Quantization" (retrieval
+figures). The case for topic maps is the owner's eval E1 on EmbeddingGemma 2: per-dimension int8 stays inside the
+seed-to-seed floor of the full vectors on every measure (kNN recall@15 0.906 against 0.909; ARI 0.587 and 0.947
+against floors of 0.583 to 0.593 and 0.933 to 0.951). Numbers and source are in `docs/SCALE.md`, section 2.
+
+### Where it differs from the reference implementation, and why
+
+- **Symmetric, per dimension, max-abs.** `scale_j = max |x_j| / 127` over the kept rows; codes -127..=127; per
+  dimension and symmetric as in E1 (ruling R14). Max-abs never clips a fitted row, so the worst error of a fitted value
+  is half a step. Under cosine rows are unit-normalised before quantising (E1's vectors were unit length), so the
+  scales describe directions, not norms.
+- **Scales fixed at fit time** (R14) and stored in the model (`ModelParts::int8_scales`, format version 2). New rows
+  are quantised with them (`quantise`), not with scales of their own batch, so a placement does not depend on what else
+  arrived with it. Values past a stored scale's range clamp to ±127.
+- **No int8 kernel.** Rows are de-quantised a block at a time into the `f32` scratch that `gather` already fills, and
+  the block goes through the same `matrixmultiply` call (`linalg::dequantise`, `Vectors::gather`). The article's
+  speed-ups come from int8 arithmetic; here int8 is for memory only, and the code path after the gather is the `f32`
+  one. Rows read one at a time (centroid sums, distance refinement, representatives) are de-quantised into a small
+  per-task buffer.
+- **Excluded rows** are stored as code -128, which reads as NaN, so the guards exclude them on the copy exactly as the
+  `f32` copy's NaN rows; the input report keeps the original reasons.
+
+### Parameters
+
+`Reduction::Int8` (no parameter). `PlanLimits::int8` (default on) lets the planner choose it. `quantise(v, scales, c)`
+quantises with given scales; `MapModel::int8_scales()` returns a model's. Rule 8's estimate counts two passes over
+the input for int8 (one for the scales, one for the codes) at S14's `copy_bytes_per_second`.

@@ -12,8 +12,9 @@ indexing documents day by day, or a one-off analysis.
    exact duplicates are collapsed with a weight. Nothing here fails the run; a wrong buffer length is `Error::Shape`.
 2. **Plan** (`plan`): from n, d, the machine's RAM and cores and your time budget, decides the reduction, the kNN
    method, how many rows to fit and the HDBSCAN path. Every decision is a note in the report.
-3. **Reduce** (`reduce`): Matryoshka truncation, only when the plan needs it and you declared the model's sizes in
-   `Hints::matryoshka_dims`.
+3. **Reduce** (`reduce`): only when the plan needs it. First the int8 working copy (a quarter of the memory, inside
+   the seed floor in eval E1), then Matryoshka truncation to a size you declared in `Hints::matryoshka_dims`, not
+   below 512 (ruling R9; see `docs/SCALE.md`).
 4. **kNN graph** (`knn_graph`): exact up to 30,000 rows, partitioned above.
 5. **Layout** (`layout`): a 2-D map for display, and a 5-D layout of the same graph as the space HDBSCAN runs in.
 6. **HDBSCAN** (`hdbscan`): clusters, membership strength and persistence. Rows in no cluster are `Label::Noise`.
@@ -40,11 +41,14 @@ is no tree; the call still succeeds.
 - **Per row:** label (cluster id, noise or excluded), strength, map coordinates. These are the engine's data, stored in
   whatever format it uses.
 - **The model:** `tm.model.into_parts()` gives plain arrays (`ModelParts`) to store; `MapModel::from_parts` checks
-  every length and range when you load it back. It holds the reduction, the cells, the fitted rows' coordinates,
-  labels, strengths and the topic tree parents.
+  every length and range when you load it back. It holds the reduction (with the int8 scales fixed at fit time,
+  when the reduction is int8), the cells, the fitted rows' coordinates, labels, strengths and the topic tree parents.
+  `ModelParts::version` is the format (`MODEL_FORMAT_VERSION`, 2); models stored as version 1 still load.
 - **Not the model's vectors:** `place` takes the fitted working vectors back from you (`fitted: &Vectors`). With no
   reduction and no sampling they are the input itself; otherwise they are the rows marked `Origin::Fitted`, in row
-  order, truncated with the plan's reduction. Truncation is a prefix, so the stored full vectors are enough.
+  order, truncated with the plan's reduction. Truncation is a prefix, so the stored full vectors are enough; for an
+  int8 model rebuild them with `quantise(&fitted_rows, model.int8_scales().unwrap(), &control)`, which gives the
+  fit's codes byte for byte.
 - **The seed.** The same input, parameters and seed give the same bytes at any thread count, so a rebuild is
   reproducible.
 
@@ -83,10 +87,12 @@ them, so watch for rows whose neighbours are at distance 0 after rounding.
 ## Advice for noisy data
 
 - **Cosine for text embeddings.** Pass `Metric::Cosine`; the engine normalises as it needs to.
-- **Noise is normal.** On a corpus of short questions, 35 to 40% of rows are noise at `min_cluster_size` 10; that is
-  honest, not a failure. Do not tune it away.
+- **Noise is normal.** On a corpus of short questions, 30 to 40% of rows are noise (30.1% at the default on 163k rows,
+  35 to 40% at `min_cluster_size` 10); that is honest, not a failure. Do not tune it away.
 - **`min_cluster_size` sets how many clusters.** Clusters are about 8 to 8.6 times `min_cluster_size` rows each on the
-  measured corpus, so about n / (8 x min_cluster_size) clusters. 10 gives fine topics (the default, BERTopic's); 25
+  measured corpus, so about n / (8 x min_cluster_size) clusters. Left unset it scales with the rows (ruling R12):
+  `round(n / 3,000)` clamped to 10..=100, with `min_samples` 10, so 10 up to about 30,000 rows, 54 at 163,000 (about
+  500 clusters there) and 100 from about 300,000. Set it to choose: 10 gives fine topics (BERTopic's default); 25
   gives fewer, more reproducible ones with the least noise; larger values give broad topics.
 - **Excess of mass (default) over leaf.** Leaf gives 25 to 30% more clusters but leaves half the rows as noise.
 - **Reposts and templates.** Heavy repeats are collapsed; with 137 copies of one title the rows still count in cluster

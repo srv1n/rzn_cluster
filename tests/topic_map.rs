@@ -172,7 +172,7 @@ fn fit_on_a_sample_places_the_rest() {
     let data = noisy(n, d, 9);
     let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
     for reduction in [None, Some(24)] {
-        let limits = PlanLimits { fit_cap: 1_200, min_dim: 24, ..Default::default() };
+        let limits = PlanLimits { fit_cap: 1_200, min_dim: 24, int8: false, ..Default::default() };
         let mut m = machine();
         let dims = match reduction {
             Some(x) => {
@@ -306,7 +306,7 @@ fn too_little_weight_for_a_cluster_is_all_noise() {
     let (data, _) = common::mixture(40, 8, 3, 0.2, 2);
     let v = Vectors::new(&data, 8, Metric::Euclidean).unwrap();
     let mut p = params();
-    p.hdbscan.min_cluster_size = 100;
+    p.hdbscan.min_cluster_size = Some(100);
     let tm = topic_map(&v, &p, &Control::default()).unwrap();
     assert_eq!(tm.report.input.degenerate, None);
     assert_eq!(tm.clustering.labels.n_clusters(), 0);

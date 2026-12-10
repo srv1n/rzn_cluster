@@ -192,7 +192,7 @@ fn every_public_function() {
     let tm_sampled = TopicMapParams {
         hints: Hints {
             matryoshka_dims: vec![16],
-            limits: PlanLimits { fit_cap: 1_000, min_dim: 16, ..Default::default() },
+            limits: PlanLimits { fit_cap: 1_000, min_dim: 16, int8: false, ..Default::default() },
             ..Default::default()
         },
         // Room for 16 values at 1,000 rows only.
@@ -201,6 +201,15 @@ fn every_public_function() {
     };
     let sampled_plan = topic_map(&v, &tm_sampled, &c0).unwrap().report.plan;
     assert_eq!((sampled_plan.fit_rows, sampled_plan.reduction), (1_000, Reduction::Truncate(16)));
+    let int8_plan = Plan { reduction: Reduction::Int8, ..sampled_plan.clone() };
+    let int8_copy = reduce(&v, &Reduction::Int8, &c0).unwrap();
+    let int8_v = int8_copy.vectors().unwrap();
+    let int8_g = knn_graph(&int8_v, &knn_part, &c0).unwrap();
+    let int8_map = layout(&int8_v, &int8_g, &lp, &c0).unwrap();
+    let int8_cl = hdbscan(&int8_map.as_vectors().unwrap(), &hp, &c0).unwrap();
+    let int8_mp = ModelParams { layout: lp.clone(), reduction: Reduction::Int8, ..Default::default() };
+    let int8_model =
+        MapModel::new(&int8_v, &int8_g, &int8_map, &int8_cl.labels, &int8_cl.strength, &int8_mp, &c0).unwrap();
     let staleness_t = StalenessThresholds { max_placed_share: Some(0.1), ..Default::default() };
     let drift = Drift { placed: 10, excluded: 1, noise: 2, nn_distance_sum: 1 << 32 };
 
@@ -220,6 +229,22 @@ fn every_public_function() {
         Case {
             name: "reduce",
             run: Box::new(|c| reduce(&v, &Reduction::Truncate(12), c).map(|r| format!("{:?}", r.as_slice()))),
+            long: true,
+        },
+        Case {
+            name: "reduce int8",
+            run: Box::new(|c| reduce(&v, &Reduction::Int8, c).map(|r| format!("{:?} {:?}", r.codes(), r.scales()))),
+            long: true,
+        },
+        Case {
+            name: "quantise",
+            run: Box::new(|c| quantise(&new, int8_copy.scales(), c).map(|r| format!("{:?}", r.codes()))),
+            long: true,
+        },
+        Case { name: "knn_graph int8", run: Box::new(|c| dbg(knn_graph(&int8_v, &knn_part, c))), long: true },
+        Case {
+            name: "place int8",
+            run: Box::new(|c| dbg(place(&int8_model, &int8_v, &new, &PlaceParams::default(), c))),
             long: true,
         },
         Case { name: "layout", run: Box::new(|c| dbg(layout(&v, &g, &lp, c))), long: true },
@@ -254,6 +279,13 @@ fn every_public_function() {
             name: "topic_map sampled and reduced",
             run: Box::new(|c| {
                 dbg(topic_map(&v, &TopicMapParams { plan: Some(sampled_plan.clone()), ..tm_params.clone() }, c))
+            }),
+            long: true,
+        },
+        Case {
+            name: "topic_map sampled int8",
+            run: Box::new(|c| {
+                dbg(topic_map(&v, &TopicMapParams { plan: Some(int8_plan.clone()), ..tm_params.clone() }, c))
             }),
             long: true,
         },

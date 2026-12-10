@@ -129,7 +129,7 @@ fn fit<'a>(
     let (labels, strength) = if cluster {
         // Cluster the 2-D map (any clustering will do for placement).
         let mv = map.as_vectors().unwrap();
-        let cl = hdbscan(&mv, &HdbscanParams { min_cluster_size: 10, ..Default::default() }, &c).unwrap();
+        let cl = hdbscan(&mv, &HdbscanParams { min_cluster_size: Some(10), ..Default::default() }, &c).unwrap();
         (cl.labels, cl.strength)
     } else {
         let l: Vec<Label> =

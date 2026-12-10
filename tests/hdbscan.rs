@@ -57,7 +57,7 @@ fn settings() -> [(&'static str, HdbscanParams); 5] {
     let leaf = Selection::Leaf;
     [
         ("d", HdbscanParams::default()),
-        ("m25s5", HdbscanParams { min_cluster_size: 25, min_samples: Some(5), ..Default::default() }),
+        ("m25s5", HdbscanParams { min_cluster_size: Some(25), min_samples: Some(5), ..Default::default() }),
         ("s1", HdbscanParams { min_samples: Some(1), ..Default::default() }),
         ("leaf", HdbscanParams { selection: leaf, ..Default::default() }),
         ("leafs1", HdbscanParams { min_samples: Some(1), selection: leaf, ..Default::default() }),
@@ -215,8 +215,8 @@ fn bad_input_and_parameters() {
     let v = Vectors::new(&x, 2, Metric::Euclidean).unwrap();
     let ctl = Control::default();
     for (p, name) in [
-        (HdbscanParams { min_cluster_size: 0, ..Default::default() }, "min_cluster_size"),
-        (HdbscanParams { min_cluster_size: 1, ..Default::default() }, "min_cluster_size"),
+        (HdbscanParams { min_cluster_size: Some(0), ..Default::default() }, "min_cluster_size"),
+        (HdbscanParams { min_cluster_size: Some(1), ..Default::default() }, "min_cluster_size"),
         (HdbscanParams { min_samples: Some(0), ..Default::default() }, "min_samples"),
     ] {
         match hdbscan(&v, &p, &ctl) {
@@ -225,7 +225,7 @@ fn bad_input_and_parameters() {
         }
     }
     // 20 rows, min_samples 21.
-    let p = HdbscanParams { min_cluster_size: 21, ..Default::default() };
+    let p = HdbscanParams { min_cluster_size: Some(21), ..Default::default() };
     assert!(matches!(hdbscan(&v, &p, &ctl), Err(Error::TooFewPoints { need: 21, got: 20 })));
     // Empty, one row, every row identical, every row excluded.
     for (data, need, got) in
@@ -238,7 +238,7 @@ fn bad_input_and_parameters() {
     let mut data = [0.0f32, 0.0].repeat(10);
     data.extend([5.0f32, 5.0].repeat(10));
     let v = Vectors::new(&data, 2, Metric::Euclidean).unwrap();
-    let p = HdbscanParams { min_cluster_size: 5, core_weights: CoreWeights::All, ..Default::default() };
+    let p = HdbscanParams { min_cluster_size: Some(5), core_weights: CoreWeights::All, ..Default::default() };
     let c = hdbscan(&v, &p, &ctl).unwrap();
     assert_eq!(c.labels.len(), 20);
     // Under `All`, each group of 10 copies has core distance 0 at min_samples 5: two clusters of 10.
@@ -248,7 +248,7 @@ fn bad_input_and_parameters() {
     let (x, d) = points("blobs");
     let v = Vectors::new(&x, d, Metric::Euclidean).unwrap();
     for (mcs, ms) in [(2, Some(1)), (2, None), (x.len() / d, Some(1)), (x.len() / d + 1, Some(x.len() / d))] {
-        let p = HdbscanParams { min_cluster_size: mcs, min_samples: ms, ..Default::default() };
+        let p = HdbscanParams { min_cluster_size: Some(mcs), min_samples: ms, ..Default::default() };
         let c = hdbscan(&v, &p, &ctl).unwrap();
         assert_eq!(c.labels.len(), x.len() / d);
     }
@@ -332,4 +332,69 @@ fn timing_30k_5d() {
         c.labels.n_clusters(),
         c.labels.noise().len()
     );
+}
+
+/// Ruling R12: unset, `min_cluster_size` is `round(n / 3,000)` clamped to 10..=100 (n the clustered rows,
+/// duplicates counted) and `min_samples` is 10; an explicit value always wins.
+#[test]
+fn default_sizes_scale_with_rows() {
+    let auto = HdbscanParams::default();
+    assert_eq!((auto.min_cluster_size, auto.min_samples), (None, None));
+    for (rows, want) in [
+        (0u64, 10usize),
+        (1_000, 10),
+        (31_499, 10),
+        (31_500, 11),
+        (44_999, 15),
+        (150_000, 50),
+        (162_651, 54),
+        (298_499, 99),
+        (298_500, 100),
+        (5_000_000, 100),
+        (u64::MAX, 100),
+    ] {
+        assert_eq!(auto.resolve(rows), (want, 10), "{rows} rows");
+    }
+    let mcs = HdbscanParams { min_cluster_size: Some(7), ..Default::default() };
+    assert_eq!(mcs.resolve(162_651), (7, 7), "the hdbscan library's rule when only min_cluster_size is given");
+    let ms = HdbscanParams { min_samples: Some(3), ..Default::default() };
+    assert_eq!(ms.resolve(162_651), (54, 3));
+    let both = HdbscanParams { min_cluster_size: Some(12), min_samples: Some(4), ..Default::default() };
+    assert_eq!(both.resolve(5_000_000), (12, 4));
+
+    // On 45,000 points (graph path) the default is (15, 10): the same result as setting those values, and
+    // groups of 12 points are no longer clusters of their own (with an explicit 10 they are).
+    let mut g = Gen(17);
+    let mut data = Vec::new();
+    let big = 44_880usize;
+    for i in 0..big {
+        let c = (i % 4) as f32 * 100.0;
+        data.extend_from_slice(&[c + g.normal(), g.normal()]);
+    }
+    for t in 0..10 {
+        let (cx, cy) = (50.0 + 20.0 * t as f32, 60.0);
+        for _ in 0..12 {
+            data.extend_from_slice(&[cx + 0.01 * g.normal(), cy + 0.01 * g.normal()]);
+        }
+    }
+    let n = data.len() / 2;
+    assert_eq!(n, 45_000);
+    let v = Vectors::new(&data, 2, Metric::Euclidean).unwrap();
+    let ctl = Control::default();
+    let small = |c: &Clustering| (big..n).filter(|&r| c.labels.get(r) != Label::Noise).count();
+    let a = hdbscan(&v, &auto, &ctl).unwrap();
+    let b = hdbscan(&v, &HdbscanParams { min_cluster_size: Some(10), ..Default::default() }, &ctl).unwrap();
+    println!(
+        "45,000 rows: default (15, 10) gives {} clusters, {} of 120 small-group rows clustered; explicit 10 gives {} \
+         clusters, {} clustered",
+        a.labels.n_clusters(),
+        small(&a),
+        b.labels.n_clusters(),
+        small(&b)
+    );
+    let same = HdbscanParams { min_cluster_size: Some(15), min_samples: Some(10), ..Default::default() };
+    assert_eq!(hdbscan(&v, &same, &ctl).unwrap(), a);
+    assert_eq!(b.labels.n_clusters(), 14, "4 blobs and 10 groups of 12");
+    assert!(a.labels.n_clusters() < 14);
+    assert!((big..n).all(|r| b.labels.get(r) != b.labels.get(big) || r < big + 12), "groups apart at 10");
 }

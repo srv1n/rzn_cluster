@@ -36,8 +36,14 @@ fn machine(ram: u64, cores: usize, in_ram: bool) -> Machine {
     Machine { ram_bytes: ram, cores, kernel_gflops: 0.0, input_in_ram: in_ram }
 }
 
+/// Hints for the truncation rules as S13 tabled them: int8 off and `min_dim` 256, so the Matryoshka ladder
+/// is exercised on its own. Ruling R9's defaults (int8 first, `min_dim` 512) are tested in `tests/int8.rs`.
 fn hints(dims: &[usize]) -> Hints {
-    Hints { matryoshka_dims: dims.to_vec(), ..Default::default() }
+    Hints { matryoshka_dims: dims.to_vec(), limits: trunc_limits(), ..Default::default() }
+}
+
+fn trunc_limits() -> PlanLimits {
+    PlanLimits { int8: false, min_dim: 256, ..Default::default() }
 }
 
 fn rules(p: &Plan) -> Vec<u8> {
@@ -232,7 +238,7 @@ fn planner_table() {
             b: Budget::default(),
             h: Hints {
                 matryoshka_dims: mm.to_vec(),
-                limits: PlanLimits { min_dim: 128, ..Default::default() },
+                limits: PlanLimits { min_dim: 128, ..trunc_limits() },
                 ..Default::default()
             },
             reduction: Reduction::Truncate(128),
@@ -244,12 +250,12 @@ fn planner_table() {
             rules: vec![1, 2, 4, 7],
         },
         Case {
-            name: "rule 4: no Matryoshka sizes, cannot reduce (R2: no PCA)",
+            name: "rule 4: int8 off and no Matryoshka sizes, cannot reduce (R2: no PCA)",
             n: 1_000_000,
             d: 768,
             m: machine(RESERVE + full_1m - 1, 8, false),
             b: Budget::default(),
-            h: Hints::default(),
+            h: hints(&[]),
             reduction: Reduction::None,
             knn: Some(KnnMethod::Partitioned),
             fit: 1_000_000,
@@ -367,11 +373,12 @@ fn planner_table() {
     let p = plan(1_000_000, 768, &machine(RESERVE + full_1m - 1, 8, false), &Budget::default(), &hints(&mm));
     let r4 = p.notes.iter().find(|n| n.rule == 4).unwrap();
     assert_eq!((r4.value, r4.limit), (full_1m as f64, (full_1m - 1) as f64));
-    assert!(r4.text.contains("truncated to 512") && r4.text.contains("provisional until E1"), "{}", r4.text);
+    assert!(r4.text.contains("truncated to 512, min_dim 256"), "{}", r4.text);
+    assert!(!r4.text.contains("provisional"), "min_dim is set by E1 (ruling R9): {}", r4.text);
     // The per-row figure is measured (S14): rule 2's note says so at the default and not otherwise.
     let r2 = &p.notes.iter().find(|n| n.rule == 2).unwrap().text;
     assert!(r2.contains("measured in S14") && !r2.contains("provisional"), "{r2}");
-    let h = Hints { limits: PlanLimits { bytes_per_row: 800, ..Default::default() }, ..hints(&mm) };
+    let h = Hints { limits: PlanLimits { bytes_per_row: 800, ..trunc_limits() }, ..hints(&mm) };
     let p = plan(1_000_000, 768, &machine(big, 8, true), &Budget::default(), &h);
     assert!(!p.notes.iter().find(|n| n.rule == 2).unwrap().text.contains("S14"));
 }

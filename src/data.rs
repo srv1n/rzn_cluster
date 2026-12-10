@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result, try_vec};
 use crate::guard::{self, InputReport, NO_NODE};
+use crate::linalg::dequantise;
 
 /// How two rows are compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,14 +13,55 @@ pub enum Metric {
     Euclidean,
 }
 
-/// A borrowed row-major n by `dim` `f32` matrix, with the result of the input guards.
+/// Where the rows of a [`Vectors`] live: a borrowed `f32` matrix, or an int8 working copy with one scale
+/// per dimension ([`crate::Reduction::Int8`]), de-quantised a block at a time when read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Store<'a> {
+    F32(&'a [f32]),
+    Int8 { codes: &'a [i8], scales: &'a [f32] },
+}
+
+impl<'a> Store<'a> {
+    /// Values `lo..hi` of row `i`: borrowed for `f32`, de-quantised into `buf` for int8.
+    #[inline]
+    pub(crate) fn part<'s>(self, i: usize, dim: usize, lo: usize, hi: usize, buf: &'s mut Vec<f32>) -> &'s [f32]
+    where
+        'a: 's,
+    {
+        let (a, b) = (i * dim + lo, i * dim + hi);
+        match self {
+            Store::F32(data) => &data[a..b],
+            Store::Int8 { codes, scales } => {
+                buf.clear();
+                buf.resize(hi - lo, 0.0);
+                dequantise(&codes[a..b], &scales[lo..hi], buf);
+                buf
+            }
+        }
+    }
+
+    /// Row `i`, as [`Store::part`].
+    #[inline]
+    pub(crate) fn row<'s>(self, i: usize, dim: usize, buf: &'s mut Vec<f32>) -> &'s [f32]
+    where
+        'a: 's,
+    {
+        self.part(i, dim, 0, dim, buf)
+    }
+}
+
+/// A borrowed row-major n by `dim` matrix, with the result of the input guards.
 ///
 /// Construction runs the guards once, in parallel, and never copies the data. Every step works on the
 /// *kept* rows: rows that are neither excluded nor collapsed onto an earlier identical row. A kept row
 /// carries a weight: 1 plus the number of rows collapsed onto it.
+///
+/// The rows are `f32` ([`Vectors::new`]) or, for the int8 working copy of [`crate::Reduced::vectors`],
+/// int8 codes with one scale per dimension; those are de-quantised into `f32` blocks when a step reads
+/// them, so every step runs unchanged on either.
 #[derive(Debug, Clone)]
 pub struct Vectors<'a> {
-    data: &'a [f32],
+    store: Store<'a>,
     dim: usize,
     metric: Metric,
     norms: Vec<f32>,
@@ -44,13 +86,26 @@ impl<'a> Vectors<'a> {
         if dim == 0 || data.len() % dim != 0 {
             return Err(Error::Shape { len: data.len(), dim });
         }
-        let n = data.len() / dim;
+        Self::with_store(Store::F32(data), data.len() / dim, dim, metric)
+    }
+
+    /// Wraps an int8 working copy: `codes` row-major with `scales.len()` values per row; value `j` of a
+    /// row is `codes[j] * scales[j]`, and a row of [`crate::linalg::INT8_MISSING`] codes is excluded.
+    pub(crate) fn from_int8(codes: &'a [i8], scales: &'a [f32], metric: Metric) -> Result<Self> {
+        let dim = scales.len();
+        if dim == 0 || codes.len() % dim != 0 {
+            return Err(Error::Shape { len: codes.len(), dim });
+        }
+        Self::with_store(Store::Int8 { codes, scales }, codes.len() / dim, dim, metric)
+    }
+
+    fn with_store(store: Store<'a>, n: usize, dim: usize, metric: Metric) -> Result<Self> {
         if n >= u32::MAX as usize {
             return Err(Error::TooLarge { what: "row count", limit: u32::MAX as usize - 1, got: n });
         }
-        let g = guard::run(data, n, dim, metric)?;
+        let g = guard::run(store, n, dim, metric)?;
         Ok(Vectors {
-            data,
+            store,
             dim,
             metric,
             norms: g.norms,
@@ -86,9 +141,26 @@ impl<'a> Vectors<'a> {
         &self.report
     }
 
-    /// Row `i` as given.
+    /// Row `i` as given; `None` past the end, and for every row of an int8 working copy, whose rows are
+    /// not stored as `f32` (read them with [`crate::Reduced::codes`] and [`crate::Reduced::scales`]).
     pub fn row(&self, i: usize) -> Option<&'a [f32]> {
-        self.data.get(i * self.dim..(i + 1) * self.dim)
+        match self.store {
+            Store::F32(data) => data.get(i * self.dim..(i + 1) * self.dim),
+            Store::Int8 { .. } => None,
+        }
+    }
+
+    /// The per-dimension scales when the rows are an int8 working copy.
+    pub(crate) fn int8_scales(&self) -> Option<&'a [f32]> {
+        match self.store {
+            Store::F32(_) => None,
+            Store::Int8 { scales, .. } => Some(scales),
+        }
+    }
+
+    /// Row `i` as values: borrowed for `f32`, de-quantised into `buf` for int8. `i` is below `len()`.
+    pub(crate) fn row_values<'s>(&'s self, i: usize, buf: &'s mut Vec<f32>) -> &'s [f32] {
+        self.store.row(i, self.dim, buf)
     }
 
     /// The kept rows, ascending.
@@ -110,10 +182,6 @@ impl<'a> Vectors<'a> {
         }
     }
 
-    pub(crate) fn data(&self) -> &'a [f32] {
-        self.data
-    }
-
     pub(crate) fn node_of_row(&self) -> &[u32] {
         &self.node_of_row
     }
@@ -123,51 +191,71 @@ impl<'a> Vectors<'a> {
         self.nodes.len()
     }
 
-    /// Copies the kept rows `ids` (node indices) into `out`, normalised under cosine.
-    pub(crate) fn gather(&self, ids: &[u32], out: &mut Vec<f32>) {
+    /// Appends input row `r` to `out`, normalised under cosine (de-quantised first for int8).
+    #[inline]
+    fn push_row(&self, r: usize, out: &mut Vec<f32>) {
         let d = self.dim;
-        out.clear();
-        out.reserve(ids.len() * d);
-        for &id in ids {
-            let r = self.nodes[id as usize] as usize;
-            let row = &self.data[r * d..(r + 1) * d];
-            match self.metric {
-                Metric::Euclidean => out.extend_from_slice(row),
-                Metric::Cosine => {
-                    let inv = 1.0 / self.norms[r];
-                    out.extend(row.iter().map(|x| x * inv));
+        let inv = match self.metric {
+            Metric::Euclidean => None,
+            Metric::Cosine => Some(1.0 / self.norms[r]),
+        };
+        match self.store {
+            Store::F32(data) => {
+                let row = &data[r * d..(r + 1) * d];
+                match inv {
+                    None => out.extend_from_slice(row),
+                    Some(inv) => out.extend(row.iter().map(|x| x * inv)),
                 }
             }
+            Store::Int8 { codes, scales } => {
+                let start = out.len();
+                out.resize(start + d, 0.0);
+                let dst = &mut out[start..];
+                dequantise(&codes[r * d..(r + 1) * d], scales, dst);
+                if let Some(inv) = inv {
+                    for x in dst {
+                        *x *= inv;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copies the kept rows `ids` (node indices) into `out`, normalised under cosine. An int8 working
+    /// copy is de-quantised here, into the same `f32` scratch.
+    pub(crate) fn gather(&self, ids: &[u32], out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(ids.len() * self.dim);
+        for &id in ids {
+            self.push_row(self.nodes[id as usize] as usize, out);
         }
     }
 
     /// Copies the kept rows `start..end` (node indices) into `out`, normalised under cosine.
     pub(crate) fn gather_range(&self, start: usize, end: usize, out: &mut Vec<f32>) {
-        let d = self.dim;
         out.clear();
-        out.reserve((end - start) * d);
+        out.reserve((end - start) * self.dim);
         for &r in &self.nodes[start..end] {
-            let r = r as usize;
-            let row = &self.data[r * d..(r + 1) * d];
-            match self.metric {
-                Metric::Euclidean => out.extend_from_slice(row),
-                Metric::Cosine => {
-                    let inv = 1.0 / self.norms[r];
-                    out.extend(row.iter().map(|x| x * inv));
-                }
-            }
+            self.push_row(r as usize, out);
         }
     }
 
-    /// Kept row `id` as given, and the factor [`Vectors::gather`] multiplies it by (1 / norm under
-    /// cosine, 1 otherwise).
-    pub(crate) fn node_row(&self, id: usize) -> (&'a [f32], f32) {
+    /// Kept row `id` as given (de-quantised into `buf` for int8), and the factor [`Vectors::gather`]
+    /// multiplies it by (1 / norm under cosine, 1 otherwise).
+    #[inline]
+    pub(crate) fn node_row<'s>(&'s self, id: usize, buf: &'s mut Vec<f32>) -> (&'s [f32], f32) {
+        self.node_part(id, 0, self.dim, buf)
+    }
+
+    /// Values `lo..hi` of kept row `id`, as [`Vectors::node_row`].
+    #[inline]
+    pub(crate) fn node_part<'s>(&'s self, id: usize, lo: usize, hi: usize, buf: &'s mut Vec<f32>) -> (&'s [f32], f32) {
         let r = self.nodes[id] as usize;
         let scale = match self.metric {
             Metric::Euclidean => 1.0,
             Metric::Cosine => 1.0 / self.norms[r],
         };
-        (&self.data[r * self.dim..(r + 1) * self.dim], scale)
+        (self.store.part(r, self.dim, lo, hi, buf), scale)
     }
 
     /// Squared norm of kept row `id` as [`Vectors::gather`] returns it (1 under cosine).

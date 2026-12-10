@@ -87,11 +87,12 @@ pub(crate) fn own_kept(v: &Vectors, r: u32) -> Option<usize> {
 pub(crate) fn cluster_centroid(v: &Vectors, members: &[u32], out: &mut [f32]) -> Result<u64> {
     let mut acc = try_vec(v.dim(), 0f64)?;
     let mut total = 0u64;
+    let mut buf = Vec::new();
     for &r in members {
         let Some(k) = own_kept(v, r) else { continue };
         let w = v.weights()[k];
         total += u64::from(w);
-        let (row, scale) = v.node_row(k);
+        let (row, scale) = v.node_row(k, &mut buf);
         let f = f64::from(w) * f64::from(scale);
         for (a, &x) in acc.iter_mut().zip(row) {
             *a += f * f64::from(x);

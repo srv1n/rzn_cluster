@@ -305,11 +305,11 @@ fn count_zero(v: &Vectors, g: &KnnGraph) -> u64 {
     let cosine = v.metric() == Metric::Cosine;
     (0..g.len())
         .into_par_iter()
-        .map(|i| {
+        .map_init(Vec::new, |buf, i| {
             let scale = if cosine {
                 1.0
             } else {
-                let row = v.row(g.rows[i] as usize).unwrap_or(&[]);
+                let row = v.row_values(g.rows[i] as usize, buf);
                 row.iter().map(|x| x * x).sum::<f32>().sqrt()
             };
             g.distances(i).iter().filter(|&&d| d <= f32::EPSILON * scale).count() as u64
@@ -407,8 +407,10 @@ fn polish(v: &Vectors, query: usize, ids: &mut [u32], dist: &mut [f32]) {
         heap.resize(found, (f32::INFINITY, NONE));
         &mut heap
     };
+    // Scratch for an int8 working copy (no allocation for f32 rows).
+    let mut bufs = (Vec::new(), Vec::new());
     for (slot, &cid) in list.iter_mut().zip(ids.iter()) {
-        *slot = (node_dist(v, query, cid as usize), cid);
+        *slot = (node_dist(v, query, cid as usize, &mut bufs), cid);
     }
     list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     for (t, &(e, cid)) in list.iter().enumerate() {
@@ -419,9 +421,10 @@ fn polish(v: &Vectors, query: usize, ids: &mut [u32], dist: &mut [f32]) {
 
 /// Squared distance of two kept nodes as the search measures it: squared Euclidean, or 1 - cosine
 /// computed as half the squared distance of the unit rows (the same formula as [`refine`]).
-fn node_dist(v: &Vectors, a: usize, b: usize) -> f32 {
-    let (ra, sa) = v.node_row(a);
-    let (rb, sb) = v.node_row(b);
+/// `bufs` are scratch for an int8 working copy.
+fn node_dist(v: &Vectors, a: usize, b: usize, bufs: &mut (Vec<f32>, Vec<f32>)) -> f32 {
+    let (ra, sa) = v.node_row(a, &mut bufs.0);
+    let (rb, sb) = v.node_row(b, &mut bufs.1);
     let half = if v.metric() == Metric::Cosine { 0.5 } else { 1.0 };
     let mut acc = [0f32; 8];
     let (ca, cb) = (ra.chunks_exact(8), rb.chunks_exact(8));
@@ -494,6 +497,7 @@ fn refine_pass(
         bi.par_chunks_mut(BLOCK * k).zip(bd.par_chunks_mut(BLOCK * k)).enumerate().try_for_each(
             |(b, (oi, od))| -> Result<()> {
                 let mut cand: Vec<u32> = Vec::new();
+                let mut bufs = (Vec::new(), Vec::new());
                 for (r, (li, ld)) in oi.chunks_exact_mut(k).zip(od.chunks_exact_mut(k)).enumerate() {
                     let i = batch[b * BLOCK + r] as usize;
                     let own = &ids[i * k..(i + 1) * k];
@@ -512,7 +516,7 @@ fn refine_pass(
                         if j as usize == i || own.contains(&j) {
                             continue;
                         }
-                        let e = node_dist(v, i, j as usize);
+                        let e = node_dist(v, i, j as usize, &mut bufs);
                         if e <= ld[k - 1] {
                             push_top(li, ld, j, e);
                         }

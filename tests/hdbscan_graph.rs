@@ -30,7 +30,7 @@ fn fixture(name: &str) -> (Vec<f32>, usize) {
 fn settings() -> [(&'static str, HdbscanParams); 3] {
     [
         ("default", HdbscanParams::default()),
-        ("m25s5", HdbscanParams { min_cluster_size: 25, min_samples: Some(5), ..Default::default() }),
+        ("m25s5", HdbscanParams { min_cluster_size: Some(25), min_samples: Some(5), ..Default::default() }),
         ("leaf", HdbscanParams { selection: Selection::Leaf, ..Default::default() }),
     ]
 }
@@ -106,7 +106,7 @@ fn unjoined_groups_join_at_their_distance() {
     }
     let v = Vectors::new(&x, 2, Metric::Euclidean).unwrap();
     let p = HdbscanParams {
-        min_cluster_size: 10,
+        min_cluster_size: Some(10),
         min_samples: Some(4),
         graph_neighbors: Some(4),
         path: HdbscanPath::Graph,
@@ -138,7 +138,7 @@ fn graph_parameters() {
     // Tiny inputs on the graph path.
     let data = [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0];
     let v = Vectors::new(&data, 2, Metric::Euclidean).unwrap();
-    let p = HdbscanParams { min_cluster_size: 2, path: HdbscanPath::Graph, ..Default::default() };
+    let p = HdbscanParams { min_cluster_size: Some(2), path: HdbscanPath::Graph, ..Default::default() };
     assert_eq!(hdbscan(&v, &p, &ctl).unwrap().labels.len(), 3);
     // Two distinct points of 10 copies each: the weight a core distance can reach is 20 under `All`, 11
     // under `OwnOnce` (one own row and the other point's 10) and 2 under `Distinct`.
@@ -148,7 +148,7 @@ fn graph_parameters() {
     for (rule, reach) in [(CoreWeights::All, 20), (CoreWeights::OwnOnce, 11), (CoreWeights::Distinct, 2)] {
         for path in [HdbscanPath::Exact, HdbscanPath::Graph] {
             for ms in [2, 11, 15] {
-                let p = HdbscanParams { min_cluster_size: ms, core_weights: rule, path, ..Default::default() };
+                let p = HdbscanParams { min_cluster_size: Some(ms), core_weights: rule, path, ..Default::default() };
                 let r = hdbscan(&v, &p, &ctl);
                 if ms <= reach {
                     assert_eq!(r.unwrap().labels.len(), 20, "{rule:?} {path:?} {ms}");
@@ -334,7 +334,7 @@ fn clustering_space() {
                 for &rule in &rules {
                     for sel in selections {
                         let p = HdbscanParams {
-                            min_cluster_size: m,
+                            min_cluster_size: Some(m),
                             core_weights: rule,
                             selection: sel,
                             ..Default::default()

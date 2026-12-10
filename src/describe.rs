@@ -65,8 +65,8 @@ fn dist(a: &[f32], b: &[f32]) -> f32 {
 /// `out[i]` = cosine (dot of the normalised row with the unit `target`) or Euclidean distance of candidate
 /// `ks[i]` to `target`.
 fn against(v: &Vectors, ks: &[u32], target: &[f32], out: &mut [f32]) {
-    let one = |k: &u32| {
-        let (row, scale) = v.node_row(*k as usize);
+    let one = |k: &u32, buf: &mut Vec<f32>| {
+        let (row, scale) = v.node_row(*k as usize, buf);
         match v.metric() {
             Metric::Cosine => dot(row, target) * scale,
             Metric::Euclidean => dist(row, target),
@@ -74,20 +74,23 @@ fn against(v: &Vectors, ks: &[u32], target: &[f32], out: &mut [f32]) {
     };
     if ks.len() >= PAR_MIN {
         out.par_chunks_mut(1024).zip(ks.par_chunks(1024)).for_each(|(o, k)| {
+            let mut buf = Vec::new();
             for (o, k) in o.iter_mut().zip(k) {
-                *o = one(k);
+                *o = one(k, &mut buf);
             }
         });
     } else {
+        let mut buf = Vec::new();
         for (o, k) in out.iter_mut().zip(ks) {
-            *o = one(k);
+            *o = one(k, &mut buf);
         }
     }
 }
 
 /// Row `k` (a kept row), as it is compared: normalised under cosine.
 fn target_of(v: &Vectors, k: u32) -> Vec<f32> {
-    let (row, scale) = v.node_row(k as usize);
+    let mut buf = Vec::new();
+    let (row, scale) = v.node_row(k as usize, &mut buf);
     row.iter().map(|x| x * scale).collect()
 }
 

@@ -38,6 +38,21 @@ pub(crate) fn dots(a: &[f32], b: &[f32], dim: usize, out: &mut [f32]) -> Result<
     Ok(())
 }
 
+/// Code of a missing value in an int8 working copy (an excluded row). Symmetric quantisation uses
+/// -127..=127 only, so -128 is free; it de-quantises to NaN, which the input guards exclude.
+pub(crate) const INT8_MISSING: i8 = i8::MIN;
+
+/// De-quantises int8 codes into `f32` scratch: `out[j] = codes[j] * scales[j]` (NaN for
+/// [`INT8_MISSING`]). This is how an int8 working copy reaches [`dots`]: blocks are de-quantised into
+/// the same `f32` buffers the `f32` path gathers into, so there is one kernel for both (spec 12, P1).
+/// The three slices have the same length.
+#[inline]
+pub(crate) fn dequantise(codes: &[i8], scales: &[f32], out: &mut [f32]) {
+    for ((o, &q), &s) in out.iter_mut().zip(codes).zip(scales) {
+        *o = if q == INT8_MISSING { f32::NAN } else { f32::from(q) * s };
+    }
+}
+
 /// Inserts `(d, id)` into a row of the k best candidates, kept sorted by (distance, id). Empty slots
 /// hold `(f32::INFINITY, u32::MAX)`.
 #[inline]
