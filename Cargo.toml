@@ -45,3 +45,8 @@ harness = false
 [[bench]]
 name = "pipeline"
 harness = false
+
+[[bench]]
+name = "public"
+path = "benches/public/main.rs"
+harness = false
