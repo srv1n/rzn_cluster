@@ -280,19 +280,20 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
     let _span = tracing::info_span!("knn", n, d = v.dim(), k = p.k, partitioned).entered();
     let start = std::time::Instant::now();
     let sq = v.node_sq_norms()?;
-    let all: Vec<u32> = (0..n as u32).collect();
     // The descent's longer lists, kept when near duplicates are collapsed: they refill the lists that lose
     // an entry.
     let mut pool_lists: Option<(Vec<u32>, usize)> = None;
     let (mut ids, mut dist, cells) = if partitioned {
         let n_cells = p.cells.unwrap_or(((n as f64).sqrt() * p.cell_factor as f64).round() as usize).clamp(1, n);
-        let cells = Cells::build(v, n_cells, p.probes, c)?;
+        let mut cells = Cells::build(v, n_cells, p.probes, c)?;
         let (ids, dist) = if p.refine == 0 {
             cells.search(v, &sq, p.probes, None, p.k, true, c)?
         } else {
             // Lists of `pool` entries from the cell search, improved by NN-Descent, then cut to k.
             let pool = p.pool.max(p.k).min(n - 1);
             let (mut ids, mut dist) = cells.search(v, &sq, p.probes, None, pool, false, c)?;
+            // Each row's probe cells served the search; a repair search finds its own.
+            cells.near = None;
             let dp = descent::DescentParams { rounds: p.refine, sample: pool, delta: DESCENT_DELTA };
             descent::descent(v, &sq, &mut ids, &mut dist, pool, dp, &cells.members, c)?;
             let mut oi = try_vec(n * p.k, NONE)?;
@@ -310,6 +311,7 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
         let probes = p.probes;
         (ids, dist, Some((cells, probes)))
     } else {
+        let all: Vec<u32> = (0..n as u32).collect();
         let (ids, dist) = exact(v, &sq, &all, None, p.k, c)?;
         (ids, dist, None)
     };
