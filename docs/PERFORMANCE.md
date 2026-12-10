@@ -450,7 +450,17 @@ sampling. `reduce` is timed separately at 1M, the largest safe size: 1M x 768 to
   compression: 0.3 GB of pages free, and the process's resident size down to 1.26 GB. The run was
   stopped there rather than risk swap.
 
-The 5M row comes from the x86 run: 2,312.6 s, peak met (below).
+- 11 Dec 01:37, third attempt, alone (load 5 to 17), `nice -n 19` at 8 threads, on main 86b950d. That
+  build includes S15's change of the default probes from 8 to 16, so the kNN rows are not directly comparable
+  with the x86 run, which used 8. **Completed: 1,791.0 s** (1,797 s wall clock with generation), 1,919 clusters, 2,218 noise.
+  Peak heap 8.280 GB = input 5.120 + working 3.160 GB (632 bytes per row), against the 4.000 GB target: **met**.
+  Max RSS 10.65 GB, no swaps. Stages:
+  - kNN for the map: partition 16.2 s, neighbours 529.8 s, refine 72.7 s;
+  - 2-D layout 345.9 s, 5-D layout 571.4 s;
+  - kNN in the 5-D space 203.0 s;
+  - spanning tree 30.7 s, condense 3.8 s, describe 1.6 s.
+
+  The planner estimated 1,370.9 s, 1.31 times low.
 
 ### Python at 1M and the parity ratios
 
@@ -501,6 +511,7 @@ the 1M working peak to 772 bytes per row, the batched one is back to 624.
 | 100k x 768 | 0.307 | 0.103 | 1,034 (mostly fixed scratch) | 0.570 | yes |
 | 1M x 768 | 3.072 | 0.624 | 624 | 1.200 | yes |
 | 5M x 256 (x86) | 5.120 | 3.160 | 632 | 4.000 | yes |
+| 5M x 256 (Mac, probes 16) | 5.120 | 3.160 | 632 | 4.000 | yes |
 | `reduce` 1M x 768 to 256 | 3.072 | 1.024 (the reduced copy itself) | | | |
 
 The working peak is the whole heap peak (counting global allocator) less the input. Planner rule 2 now uses
@@ -569,8 +580,8 @@ measured (at 484 GFLOP/s calibrated). The epoch constant comes from a loaded run
   quietly.
 - **Python end to end at 1M is a lower bound.** umap-learn did not finish its spectral start in 94
   minutes (above).
-- **5M x 256 did not complete on the Mac.** It was stopped under memory pressure from other jobs (above).
-  On x86 it completed: 2,312.6 s, memory target met.
+- **5M x 256 completed on both machines.** The Mac took 1,791.0 s at 16 probes, on its third attempt, run
+  alone. x86 took 2,312.6 s at 8 probes. Both met the memory target.
 - **Spec 5.2 interim rule on x86: fails by more.** At 1M the 5-D layout took 144.6 s against 58.7 s for
   the kNN step (2.46 times). At 5M the layouts took 620 and 1,076 s against 274 + 59 s for the kNN step
   (Neighbors and Refine). See the x86 subsection and the options below.
