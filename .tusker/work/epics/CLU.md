@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-10T11:32:29Z"
-updated_at: "2026-12-10T14:03:56Z"
-state_rev: "sha256:5e99188eab3427ca3484798ddfa618a05a8a3f2a3a655857a66d4f4328d6277b"
+updated_at: "2026-12-10T15:46:52Z"
+state_rev: "sha256:45e73482d00f215d1b39174c2cc903f21a03bee413c05aa5ad36bbcfed7100b4"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -42,7 +42,7 @@ TBD.
 
 | Gate | Owner | Blocks | Action |
 |---|---|---|---|
-| [[CLU-G-0001]] | human:sarav | [[CLU-T-0012]] | Approve an 8-vCPU x86 Linux machine for the S1 kernel check and the S14 scale/parity run (name an existing box, or approve renting a Hetzner box and its spend), and confirm agents may ssh to it |
+| _None._ |  |  |  |
 
 ## Active work
 
@@ -50,10 +50,10 @@ TBD.
 
 | Task | Status | Next owner | Next action |
 |---|---|---|---|
-| [[CLU-T-0012]] | ready | human:sarav | Accept, waive, or return rework for CLU-G-0001. |
+| [[CLU-T-0012]] | ready | agent | Implement the contract, commit, then run tusker done. |
 | [[CLU-T-0013]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
 | [[CLU-T-0015]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
-| [[CLU-T-0016]] | backlog | agent | Implement the contract, commit, then run tusker done. |
+| [[CLU-T-0016]] | ready | agent | Implement the contract, commit, then run tusker done. |
 
 ## Recently completed
 
