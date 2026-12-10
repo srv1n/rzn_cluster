@@ -244,7 +244,46 @@ impl Labels {
                 }
             };
         }
-        let k = next as usize;
+        Ok((Self::from_of_row(of_row, next as usize)?, new_id))
+    }
+
+    /// Builds labels from one [`Label`] per row, for example labels an engine stored from an earlier run.
+    /// Cluster ids are renumbered in the order of each cluster's smallest row, as everywhere else, so
+    /// two labelings of the same partition are equal.
+    ///
+    /// ```
+    /// use rzn_cluster::{Label, Labels};
+    /// let l = Labels::from_labels(&[Label::Cluster(3), Label::Noise, Label::Cluster(3), Label::Cluster(1)]).unwrap();
+    /// assert_eq!(l.get(3), Label::Cluster(1));
+    /// assert_eq!(l.members(0), &[0, 2]);
+    /// ```
+    ///
+    /// Fails when a cluster id is not below the number of rows.
+    pub fn from_labels(labels: &[Label]) -> Result<Labels> {
+        let n = labels.len();
+        let mut new_id = try_vec(n, u32::MAX)?;
+        let mut next = 0u32;
+        let mut of_row = try_vec(n, EXCLUDED)?;
+        for (slot, &l) in of_row.iter_mut().zip(labels) {
+            *slot = match l {
+                Label::Excluded => EXCLUDED,
+                Label::Noise => NOISE,
+                Label::Cluster(c) => {
+                    let Some(id) = new_id.get_mut(c as usize) else {
+                        return crate::error::invalid("labels", format!("cluster id {c} is not below the {n} rows"));
+                    };
+                    if *id == u32::MAX {
+                        *id = next;
+                        next += 1;
+                    }
+                    *id
+                }
+            };
+        }
+        Self::from_of_row(of_row, next as usize)
+    }
+
+    fn from_of_row(of_row: Vec<u32>, k: usize) -> Result<Labels> {
         let mut offsets = try_vec(k + 1, 0u32)?;
         let mut noise = Vec::new();
         for (r, &l) in of_row.iter().enumerate() {
@@ -265,7 +304,7 @@ impl Labels {
                 fill[l as usize] += 1;
             }
         }
-        Ok((Labels { of_row, offsets, members, noise }, new_id))
+        Ok(Labels { of_row, offsets, members, noise })
     }
 
     /// The label of row `i` (`Excluded` past the end).

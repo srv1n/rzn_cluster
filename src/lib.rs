@@ -1,11 +1,12 @@
 //! Topic maps from embedding vectors, in pure Rust with no system libraries.
 //!
 //! The v1 rewrite is specified in `docs/SPEC-v1-fable.md` and lands story by story. Available so far:
-//! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, [`kmeans`] and [`knn_graph`].
+//! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, [`kmeans`], [`knn_graph`] and [`compare`].
 
 // Parts of the foundation that the next stories (k-means, kNN) call are not used yet.
 #![allow(dead_code)]
 
+mod compare;
 mod control;
 mod data;
 mod error;
@@ -15,6 +16,7 @@ mod knn;
 mod linalg;
 mod rng;
 
+pub use compare::{Stability, compare};
 pub use control::{Control, Progress, Stage};
 pub use data::{Label, Labels, Metric, Vectors};
 pub use error::{Error, Result};
