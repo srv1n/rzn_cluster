@@ -7,7 +7,7 @@ Machines:
 | Name | CPU | Threads | RAM | OS, compiler |
 |---|---|---|---|---|
 | M1 Pro | Apple M1 Pro, 6 performance + 2 efficiency cores | 8 | 32 GB | macOS (Darwin 25.5), rustc 1.100.0 |
-| x86 server | 8-vCPU x86 Linux | 8 | 16 GB | **pending: not measured yet** |
+| x86 server | Hetzner cx43: AMD EPYC-Rome, 8 vCPU | 8 | 16 GB (16.4 GB seen) | Linux, release profile (S1 and S14, 10 Dec 2026) |
 
 ## S1: kernel decision (spec 2.2 and 4.2)
 
@@ -53,10 +53,12 @@ Rule (spec 4.2): eight single-threaded `matrixmultiply` kernels side by side mus
 | Machine | `matrixmultiply` blocks of 1,024, best | Half of `gemm` own 8 threads, best | Pass |
 |---|---|---|---|
 | M1 Pro | 341 | 186 (against the spec's quiet 537: 269) | **Yes**, in every paired round (worst ratio 0.76) and against the spec's figure |
-| x86 server | pending | pending | pending |
+| x86 server | 626 (rounds: 626, 625, 624) | 274 (`gemm` own threads best 548) | **Yes**, in every round (`matrixmultiply` blocks 1.14 to 1.21 times `gemm` own threads); `gemm` blocks of 1,024: 679 |
 
 **Kernel: `matrixmultiply` 0.3.11 (default features, no `threading`), called single-threaded on blocks of
-at most 1,024 rows.** The choice is provisional until the x86 row is measured; switching to `gemm` is one
+at most 1,024 rows.** The x86 row confirms it (S14, `x86-s1.log`, load 1.3 to 3.5): the rule passes there
+by a wide margin. `gemm` in the same blocks is 8% faster (679 against 626 GFLOP/s), which is not enough to
+change kernels. One thread on x86: `matrixmultiply` 84, `gemm` 90 GFLOP/s. Switching to `gemm` is one
 function in `src/linalg.rs`. Blocks of 256 were no better than 1,024 within the noise, so 1,024 stays.
 
 ## S2: k-means
@@ -210,7 +212,7 @@ unequal size and spread.
 | Machine | Load average | Cells | Time | Recall at 15, 2,000 sampled rows against brute force |
 |---|---|---|---|---|
 | M1 Pro | 105 to 170 (about 15 to 20 times oversubscribed) | 1,000 | 578 s | 0.9994 |
-| x86 server | pending: no access yet | | | |
+| x86 server (S14, `pipeline knn 1000000 768 8:1`) | 6.6 | 1,000 | 59.64 s | 0.9994 |
 
 The machine was nowhere near quiet, so 578 s is an upper bound. The target class of spec 5.1 is "under a
 few minutes"; it has to be re-timed on a quiet machine before it can be judged (S14). Under 6 GB: the
@@ -347,8 +349,8 @@ fast_hdbscan 0.3.4, scikit-learn 1.9.0, NumPy 2.4.3 on Accelerate, SciPy 1.18.0,
 every timing** (from `uptime`, start and end of the run). Loads ran from 6 to over 200; the Rust side uses
 all 8 threads and slows with load much more than single-threaded Python steps (UMAP with a seed, hdbscan)
 or Accelerate's matrix unit (scikit-learn's k-means). Ratios taken at different loads are marked.
-The x86 server rows are **pending**. Gate CLU-G-0001 blocked them; the owner has since approved a box,
-and the lead is running them. The commands are at the end of this section.
+The x86 server rows were measured afterwards by the lead on the approved box, which was quiet (load 1 to 8).
+They are in the x86 subsection at the end of this section, with the commands.
 
 Data: synthetic embedding-like rows generated in RAM (never written), identical in Rust and NumPy:
 row r = centre of topic j(r) + spread(j) x Gaussian noise, every value a pure function of (row, column)
@@ -448,7 +450,7 @@ sampling. `reduce` is timed separately at 1M, the largest safe size: 1M x 768 to
   compression: 0.3 GB of pages free, and the process's resident size down to 1.26 GB. The run was
   stopped there rather than risk swap.
 
-The 5M row comes from the x86 run (below).
+The 5M row comes from the x86 run: 2,312.6 s, peak met (below).
 
 ### Python at 1M and the parity ratios
 
@@ -498,7 +500,7 @@ the 1M working peak to 772 bytes per row, the batched one is back to 624.
 |---|---|---|---|---|---|
 | 100k x 768 | 0.307 | 0.103 | 1,034 (mostly fixed scratch) | 0.570 | yes |
 | 1M x 768 | 3.072 | 0.624 | 624 | 1.200 | yes |
-| 5M x 256 | 5.120 | at most about 3.5 (resident size at 13 minutes; the run did not finish on the Mac) | | 4.000 | pending (x86) |
+| 5M x 256 (x86) | 5.120 | 3.160 | 632 | 4.000 | yes |
 | `reduce` 1M x 768 to 256 | 3.072 | 1.024 (the reduced copy itself) | | | |
 
 The working peak is the whole heap peak (counting global allocator) less the input. Planner rule 2 now uses
@@ -568,18 +570,25 @@ measured (at 484 GFLOP/s calibrated). The epoch constant comes from a loaded run
 - **Python end to end at 1M is a lower bound.** umap-learn did not finish its spectral start in 94
   minutes (above).
 - **5M x 256 did not complete on the Mac.** It was stopped under memory pressure from other jobs (above).
-  Its time and peak come from the x86 run.
-- **x86 server**: pending (below).
+  On x86 it completed: 2,312.6 s, memory target met.
+- **Spec 5.2 interim rule on x86: fails by more.** At 1M the 5-D layout took 144.6 s against 58.7 s for
+  the kNN step (2.46 times). At 5M the layouts took 620 and 1,076 s against 274 + 59 s for the kNN step
+  (Neighbors and Refine). See the x86 subsection and the options below.
+- **The planner's time estimate is 2 times low at 5M on x86**: 1,199.5 s against 2,312.6 s (below).
 
-### x86 server (pending, gate CLU-G-0001)
+### x86 server
 
-The owner approved an x86 box (8 vCPU AMD EPYC-Rome, 15 GB RAM); the lead runs these and adds the rows.
-With 15 GB, 5M x 768 (15.4 GB) does not fit in RAM. The 5M case is generated at 256 directly, and
-`reduce` is timed at 1M.
+Hetzner cx43 (AMD EPYC-Rome, 8 vCPU, 16 GB), 10 Dec 2026, code `6312358`, run by the lead. The full stdout
+is `x86-s14.log` and `x86-s1.log` in the main checkout's `.tusker/scratch/CLU-T-0012/`. The box was quiet:
+the 1-minute load was 1.3 to 8 throughout, about 6 to 8 during its own Rust runs. The same Python package
+versions were used, in a virtualenv. The checksum matched the Mac's (sum -800.109263). With 16 GB, 5M x 768
+does not fit, so 5M was generated at 256 directly.
+
+Commands:
 
 ```
 cargo bench --bench pipeline --no-run      # then B=<the printed executable>
-$B check 20000 768                         # sum -800.109263, as on the Mac
+$B check 20000 768
 $B map 100000 768 ; $B knn 100000 768 8:1,4:1,2:0 ; $B kmeans 100000 768 1000 6
 $B map 1000000 768 ; $B knn 1000000 768 8:1,2:0 ; $B kmeans 1000000 768 1000 6 ; $B reduce 1000000 768 256
 $B layout 1000000 768 $S/layout5_1000000.f32 ; $B hdbscan $S/layout5_1000000.f32 auto 10
@@ -588,12 +597,133 @@ python3 -I benches/parity.py steps 100000 $S
 python3 -I benches/parity.py knn 1000000 16,24,32
 python3 -I benches/parity.py rest 1000000 $S
 python3 -I benches/parity.py blobs $S ; $B hdbscan $S/blobs30k.f32 exact 10 ; $B hdbscan $S/blobs30k.f32 graph 10
-cd probe/gemm && cargo build --release && ./target/release/gemm-probe own   # and the other S1 probe lines
+cd probe/gemm && cargo build --release && ./target/release/gemm-probe own   # and the other S1 lines (S1 above)
 ```
 
-| Run | x86 |
-|---|---|
-| S1 kernel probe | pending |
-| 100k x 768: stages, peak, Python parity | pending |
-| 1M x 768: stages, peak, Python parity | pending |
-| 5M x 256 | pending |
+Stages of `topic_map`, span in seconds (`pipeline map`):
+
+| Stage | 100k x 768 (load 2.4 to 3.6) | 1M x 768 (load 6.5) | 5M x 256 (load 5.7 to 7.3) |
+|---|---|---|---|
+| Calibrated kernel | 619 GFLOP/s | 604 GFLOP/s | 643 GFLOP/s |
+| kNN: Partition / Neighbors / Refine | 0.53 / 1.52 / 0.45 (2.50) | 5.38 / 42.99 / 11.31 (59.68) | 15.55 / 274.40 / 59.38 (349.33) |
+| Map (2-D): fuzzy graph / start / epochs | 0.09 / 0.28 / 4.24 (4.61) | 1.70 / 2.69 / 58.26 (62.65) | 11.35 / 4.41 / 619.71 (635.47) |
+| Clustering space (5-D): fuzzy graph / start / epochs | 0.09 / 0.28 / 5.51 (5.88) | 1.76 / 2.80 / 134.07 (138.63) | 11.25 / 4.65 / 1075.57 (1091.47) |
+| HDBSCAN: Partition / Neighbors / Refine / SpanningTree / Condense | 0.04 / 0.45 / 0.21 / 0.31 / 0.20 (1.21) | 0.42 / 9.10 / 3.49 / 5.69 / 1.08 (19.78) | 4.13 / 158.61 / 25.28 / 41.17 / 5.21 (234.40) |
+| Describe | 0.03 | 0.35 | 1.93 |
+| **topic_map** | **14.23** | **281.09** | **2,312.60** |
+| Clusters, noise | 1,661, 488 | 1,959, 103 | 1,990, 1,024 |
+| Peak heap = input + working | 0.410 = 0.307 + 0.103 GB | 3.696 = 3.072 + 0.624 GB | 8.280 = 5.120 + 3.160 GB |
+| Working bytes per row (scratch included) | 1,026 | 624 | 632 |
+| Spec 5.3 target 700 x n + 0.5 GB | 0.570 GB: **met** | 1.200 GB: **met** | 4.000 GB: **met** |
+| Planner estimate | 24.8 s | 275.9 s | 1,199.5 s |
+
+The working bytes per row are the same as on the Mac (624 at 1M), and 632 at 5M. The 600 per row of rule 2
+holds to 5M, with about 30 MB of fixed scratch.
+
+Other x86 runs:
+- `knn`:
+  - 100k: 2.40 s at recall 0.9902 (8 probes, refine 1); 1.87 s at 0.9877 (4:1); 1.18 s at 0.9563 (2:0).
+  - 1M: 59.64 s at 0.9994 (8:1); 22.26 s at 0.9918 (2:0).
+- `kmeans`, k 1,000:
+  - 100k: 1 round 0.713 s, 6 rounds 2.464 s, so 0.350 s a round.
+  - 1M: 1 round 6.648 s, 6 rounds 22.947 s, so 3.26 s a round.
+- `reduce` 1M x 768 to 256: 0.39 and 0.36 s (7.9 and 8.5 GB/s).
+- `layout 1000000 768`: kNN 58.67 s, map 61.69 s, 5-D 144.60 s.
+- `hdbscan` on that 1M 5-D layout: 19.76 and 19.69 s (1,957 clusters, 94 noise).
+- S6's blobs at 30,000 x 5: exact path 3.75 and 3.62 s; graph path 0.50 and 0.52 s; 37 clusters both.
+
+Python on x86:
+- 100k `steps` (load 1.3 to 7):
+  - Numba JIT warm-up 162.9 s, not counted.
+  - pynndescent seeded 60.01 s at recall 0.9859. This first seeded call seems to include compilation the
+    warm-up missed; unseeded took 2.41 s at 0.9862.
+  - umap-learn: 5-D seeded 121.38 s, 2-D seeded 110.83 s; 5-D unseeded 77.28 s, 2-D unseeded 73.81 s.
+  - hdbscan 3.77 s (1,646 clusters, 434 noise); fast_hdbscan 1.73 s (1,621 clusters, 479 noise).
+  - Ward 0.72 s; representatives 0.12 s.
+  - KMeans: 1 round 0.74 s, 6 rounds 2.19 s, so 0.29 s a round.
+  - End to end: seeded 294.79 s, unseeded 156.07 s.
+  - The script's peak RSS read 0.01 GB because Linux reports `ru_maxrss` in KiB. That means 5 to 15 GB;
+    the script is fixed for later runs.
+- 1M:
+  - pynndescent: 16 neighbours 23.32 s (recall 0.8837); 24 neighbours 33.98 s (0.9674); 32 neighbours
+    45.87 s (0.9909).
+  - `rest` on our 1M 5-D layout: hdbscan 47.35 s (1,957 clusters, 70 noise); fast_hdbscan 31.19 s;
+    Ward 1.11 s; representatives 0.62 s; KMeans 1 round 6.16 s, 6 rounds 20.69 s (2.91 s a round).
+  - UMAP at 1M was not run on x86: on the Mac it had not finished its spectral start after 94 minutes.
+- Blobs at 30,000 x 5: scikit-learn HDBSCAN 5.22 and 5.14 s; hdbscan 1.64 then 0.56 s; fast_hdbscan
+  0.19 and 0.20 s.
+
+Parity on x86 (ours ÷ reference; both sides on a quiet machine, so these ratios are cleaner than the Mac's):
+
+| Step | 100k | 1M | Bar |
+|---|---|---|---|
+| kNN graph at equal recall | 4:1 1.87 s at 0.9877 against unseeded pynndescent 2.41 s at 0.9862: **0.78**. Defaults 2.40 s at 0.9902: 1.00 | 2:0 22.26 s at 0.9918 against 32 neighbours 45.87 s at 0.9909: **0.49** | **met** |
+| Map layout (2-D) | 4.61 s against umap-learn seeded 110.83 s: **0.042** (unseeded 0.062) | (umap-learn not run) | **met** |
+| Clustering layout (5-D) | 5.88 s against 121.38 s: **0.048** (unseeded 0.076) | (umap-learn not run) | **met** |
+| HDBSCAN | 1.21 s on our layout against hdbscan 3.77 s on umap-learn's: 0.32 (fast_hdbscan 1.73 s) | 19.7 s against 47.35 s on the same layout: **0.42** (fast_hdbscan 31.19 s: 0.63) | **met** |
+| Ward and representatives | 0.03 s against 0.84 s | 0.35 s against 1.73 s | |
+| k-means round, k 1,000 | 0.350 s against 0.29 s: **1.21** | 3.26 s against 2.91 s: **1.12** (6 rounds: 22.9 s against 20.7 s) | 2 to 4 times: **met** (under 2) |
+| End to end | 14.23 s against 294.79 s seeded: **0.048** (unseeded 156.07 s: 0.091) | 281.09 s; Python without UMAP is already 72 s, and its UMAP did not finish in 94 minutes on the Mac | **met** at 100k |
+| Exact HDBSCAN at 30,000 x 5 (S6) | exact 3.62 s against hdbscan 0.56 s: 6.5; graph path 0.50 s: **0.9** | | the graph path, the default above 5,000 since S14: **met** |
+
+**k-means on x86.** scikit-learn there runs on OpenBLAS, which has no matrix unit to use. Ours is 1.12
+times scikit-learn at 1M (22.9 s against 20.7 s for 6 rounds) and 1.21 times at 100k. The Mac's 3.3 to 3.6
+is Accelerate's matrix unit, not a weakness of the round itself.
+
+**Spec 5.2 interim rule on x86: fails by more than on the Mac.** At 1M the 5-D layout takes 144.6 s
+alone (138.6 s inside `topic_map`). The kNN step takes 58.7 s (59.7 s inside `topic_map`): 2.46 times.
+The 2-D map, 62 s, is also just over the step. At 5M the 2-D layout takes 620 s and the 5-D layout
+1,076 s, against 274 + 59 = 333 s for Neighbors and Refine (349 s with Partition). HDBSCAN, 234 s at 5M
+and 19.8 s at 1M, is under the step. On x86 the kNN step is faster than on the M1, because the kernel
+calibrates at 604 to 643 GFLOP/s against 334 to 484. The layout epochs are slower, because they are
+random reads of other points' coordinates, which are limited by memory latency. Per node and epoch (8
+cores):
+
+| | M1 Pro (loaded) | x86 (quiet) |
+|---|---|---|
+| 1M, 2-D | 1.8e-6 | 2.3e-6 |
+| 1M, 5-D | 3.8e-6 | 5.4e-6 |
+| 5M, 2-D | — | 5.0e-6 |
+| 5M, 5-D | — | 8.6e-6 |
+
+**Planner estimate on x86.** It was close at 1M (275.9 s against 281.1 s) and 2 times low at 5M (1,199.5 s
+against 2,312.6 s). The M1 constants are not what is wrong: at 1M they carried over. What is wrong is
+that two terms grow faster than linearly with the number of rows.
+- Layout epochs: the model gives 875 s at 5M against 1,696 s measured. The cost per node and epoch grows
+  from 1M to 5M (2.3e-6 to 5.0e-6 for 2-D on x86) as the coordinate arrays and the graph fall out of the
+  caches.
+- kNN joins at 256 dimensions: the model gives about 185 s against 349 s. Neighbors reached about a third
+  of the calibrated rate at 5M x 256, against about 0.6 at 1M x 768, because shorter rows give the kernel
+  less work for each row gathered.
+- Graph HDBSCAN: 125 s modelled against 234 s.
+
+A fix would need an epoch cost that rises with the fitted rows once the arrays leave the cache, or a
+memory-latency probe beside `calibrate`, and a kernel efficiency that depends on the dimension. That needs
+a second large point measured on the M1, so the constants are not retuned here. No one-line change is
+clearly right. Until then the estimate is reliable to 1M and low by about 2 times at 5M.
+
+### Options for the spec 5.2 interim rule (for the owner; none implemented)
+
+The rule fails because the kNN step became fast (the S14 fix) while the layouts stay memory-bound. The
+spec 5.4 bars hold by a wide margin: the layouts take under 0.05 of seeded umap-learn's time, and under
+0.08 of unseeded. Options, with
+measured costs where they exist:
+
+1. **Fewer epochs for the clustering space.** Epoch time is linear in the epoch count. At 1M on x86, 200
+   epochs of the 5-D layout take 134 s, so about 80 epochs would bring it under the 58.7 s kNN step. On
+   the M1 about 155 would (93.9 s for 200, against 75.6 s). Not measured: how many clusters change, which
+   needs the E-series quality checks. umap-learn's own default is 200 for large inputs.
+2. **Skip the 2-D map when only clusters are needed** (an option on `topic_map`). It saves 62.7 s at 1M
+   and 635 s at 5M on x86, 47.6 s at 1M on the Mac. It shortens the run, but it does not change the 5-D
+   layout's ratio to the kNN step.
+3. **Share neighbour work.** HDBSCAN builds its own kNN graph on the 5-D layout: Partition, Neighbors and
+   Refine take 13.0 s at 1M and 188 s at 5M on x86. Using the input-space graph instead would save that,
+   but it changes the method, because it gives neighbours in a different space.
+4. **Fit on a sample and place the rest** (planner rule 6, `fit_cap`). Layout time scales with the fitted
+   rows. At 5M a 1M fit would cut the layouts from 1,727 s to about the 1M figures (62.7 and 138.6 s on
+   x86), plus placement. The default `fit_cap` is already 1M; the 5M run here fitted all rows on purpose.
+5. **Make the epochs cheaper without changing results.** Two such changes were tried on the Mac under
+   load and did not show a reliable gain (S5 re-check above). A quiet x86 run could settle the
+   per-dimension compiled loop. Reordering nodes for locality could also help; that has not been measured.
+6. **Restate the rule** against umap-learn's layout time (met by 13 to 58 times) or as a share of end-to-end
+   time, instead of against the kNN step, which this story made faster.

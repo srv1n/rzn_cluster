@@ -191,7 +191,8 @@ def steps(n, out, unseeded=True, do_kmeans=True):
     if unseeded:
         T["e2e_unseeded"] = round(sum(T[k] for k in ("knn_pynndescent_unseeded", "umap5_unseeded", "umap2_unseeded",
                                                        "fast_hdbscan", "ward", "representatives")), 2)
-    T["peak_rss_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e9, 2)
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS, KiB on Linux
+    T["peak_rss_gb"] = round(rss * (1 if sys.platform == "darwin" else 1024) / 1e9, 2)
     print(json.dumps(T), flush=True)
     json.dump(T, open(os.path.join(out, f"python_{n}.json"), "w"), indent=1)
 
