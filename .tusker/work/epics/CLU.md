@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-10T11:32:29Z"
-updated_at: "2026-12-10T13:53:36Z"
-state_rev: "sha256:e6ba0266854cd860428b8bd0531a71065c0a94daca531dd6df8339ed771657c4"
+updated_at: "2026-12-10T14:03:56Z"
+state_rev: "sha256:5e99188eab3427ca3484798ddfa618a05a8a3f2a3a655857a66d4f4328d6277b"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -52,7 +52,6 @@ TBD.
 |---|---|---|---|
 | [[CLU-T-0012]] | ready | human:sarav | Accept, waive, or return rework for CLU-G-0001. |
 | [[CLU-T-0013]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
-| [[CLU-T-0014]] | ready | agent | Implement the contract, commit, then run tusker done. |
 | [[CLU-T-0015]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
 | [[CLU-T-0016]] | backlog | agent | Implement the contract, commit, then run tusker done. |
 
@@ -73,3 +72,4 @@ TBD.
 | [[CLU-T-0009]] |  | 2026-12-10T12:51:22Z |
 | [[CLU-T-0010]] |  | 2026-12-10T13:13:21Z |
 | [[CLU-T-0011]] |  | 2026-12-10T13:53:36Z |
+| [[CLU-T-0014]] |  | 2026-12-10T14:03:56Z |
