@@ -127,3 +127,28 @@ at 5M rows, 768 to 256: input 5e6 x 768 x 4 = 15.36 GB (mapped, not resident); w
 5.12 GB; guards 16 bytes x 5e6 = 0.08 GB held (0.16 GB at their peak). Heap peak about 5.2 GB, the same
 shape as the measured 1.04 GB at 1M (all of it scales with the row count). At the measured 4 to 7 GB/s the
 pass would take 2 to 4 s from a warm cache; a cold file is bounded by the disk read speed instead.
+
+## S6: exact HDBSCAN at 30,000 x 5 (M1 Pro, 10 Dec 2026, load average 120 to 165)
+
+Data: `make_blobs(30000, 5 features, 40 centres, std 0.6, random_state 5)`, `min_cluster_size` 10,
+`min_samples` 10 (sklearn's meaning). Command: `RZN_HDBSCAN_TIMING_DATA=<file> cargo test --release --test
+hdbscan -- --ignored --nocapture timing` under `/usr/bin/time -p`; Python with `time.process_time()`. The
+machine was overloaded by other jobs (load 120 to 165 on 8 cores), so wall times are meaningless and CPU
+times are inflated against an idle machine; the comparison holds only because every tool ran under the same
+load within ten minutes.
+
+| Tool | CPU time | Wall | Result |
+|---|---|---|---|
+| Ours, 1 thread | 7.1 s (Prim alone, `min_samples` 1: 3.0 s) | 68 s | 37 clusters, 5 noise |
+| Ours, 8 threads | 6.8 s | 35 s (core distances 1.8 s) | identical |
+| `sklearn.cluster.HDBSCAN` 1.9.0 (k-d tree core distances, O(n²) Prim) | 6.8 s | 17.7 s | 37 clusters, 5 noise |
+| `hdbscan` (Boruvka over a k-d tree, `min_samples` 9) | 1.4 s | 3.4 s | 39 clusters, 177 noise |
+| `fast_hdbscan` (includes its JIT compile) | 2.7 s | 5.6 s | 37 clusters, 5 noise |
+
+Core distances are a plain all-pairs loop (spec 4.2); Prim is O(n²) with the remaining nodes kept compacted
+and the scan run in parallel above 8,192 remaining. CPU time is on par with scikit-learn's and about 5 times
+the `hdbscan` library's. Spec 5.4 asks for no slower than `hdbscan` at 100k and 1M rows, where the plan uses
+the graph path (S7), so this is not that bar; S14 measures it on a quiet machine. If the exact path must
+match `hdbscan` at 30,000, the levers are a k-d tree or grid for core distances in 2 to 5 dimensions, or a
+lower threshold for the graph path. Per-iteration synchronisation makes the parallel Prim scan sensitive to
+an overloaded machine (8 threads gave 35 s wall against 68 s on 1).

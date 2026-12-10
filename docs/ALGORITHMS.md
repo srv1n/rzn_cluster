@@ -55,3 +55,59 @@ Result: on held-out episodes the method beats equal-length splitting on both met
   published `ClassTfidfTransformer` formula in numpy. Top 10 ids identical; all 3,093 non-zero scores agree.
 - 1M documents x 20 tokens, 1,000 clusters, 50,000 terms, 8 threads: 0.19 s, peak extra heap 5.9 MB against
   195 MB for a matrix of `u32` counts (M1 Pro, load average 70 to 110 from other jobs).
+
+## S6: exact HDBSCAN, weighted (`hdbscan/`, spec 2.6)
+
+- Layout: `mst.rs` (weighted core distances, Prim over all pairs), `tree.rs` (edges to clusters: hierarchy,
+  condensed tree, stability, selection, strengths, persistence), `mod.rs` (parameters, `hdbscan`, mapping
+  nodes back to rows). The seam for the graph path (S7) is `tree::clusters_from_edges(weights, core, edges,
+  min_cluster_size, selection, control)`: any edge list (a spanning tree, a forest, or a whole graph; edges
+  that would close a cycle are skipped as in Kruskal), components left unjoined are joined at infinite
+  distance. `mst::core_of` gives a weighted core distance from a sorted neighbour list, and `finish` maps
+  node results to rows.
+- Same definitions as `sklearn.cluster.HDBSCAN`: `min_samples` counts the point itself (the `hdbscan`
+  library's value plus 1) and defaults to `min_cluster_size` (default 10); excess of mass keeps a cluster
+  unless its children's summed stability is strictly larger; leaf selection takes the leaves of the
+  condensed tree; the root is never selected (no `allow_single_cluster`, no `cluster_selection_epsilon`).
+- Weights: core distance is the first distance at which the cumulative weight, the node's own included,
+  reaches `min_samples`; cluster sizes and stability use weights. A node of weight w stands for w rows at
+  mutual-reachability distance equal to its core distance from each other, so it counts as a group of w
+  only between its core distance and the distance at which it joins anything else; joined exactly at its
+  core distance it falls apart into single rows there.
+- **Equal distances merge together.** All spanning-tree edges of one distance are applied as one step and
+  every component they join becomes a child of one node (the level-set definition of Campello and others
+  2013). scikit-learn's binary tree orders such merges by their position in the edge list. Mutual-
+  reachability distances tie often (every edge dominated by a point's core distance takes that value: 209
+  to 683 tied merges per fixture at `min_samples` 5 or 10, none at `min_samples` 1). The rule is needed for
+  the duplicate-weight bar (copies of a row tie with each other and with their neighbours) and makes the
+  hierarchy a function of the distances alone, whichever spanning tree was found. Measured effect against
+  scikit-learn 1.9.0 (`tests/hdbscan.rs`, fixtures from `tests/reference/hdbscan/make_hdbscan.py`):
+
+  | Setting | blobs | moons | digits 2-D | digits 5-D |
+  |---|---|---|---|---|
+  | EOM, defaults (ties) | ARI 0.9968, 7 = 7 clusters | 0.9987, 2 = 2 | 0.9971, 25 = 25 | 0.9991, 20 = 20 |
+  | EOM, `min_cluster_size` 25, `min_samples` 5 (ties) | 0.9981, 6 = 6 | 1.0000, 2 = 2 | 0.9995, 15 = 15 | 0.9997, 12 = 12 |
+  | EOM and leaf, `min_samples` 1 (tie-free) | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+  | Leaf, defaults (ties) | 0.8311, 17 against 18 | 0.9797, 25 = 25 | 0.9191, 57 against 59 | 0.9555, 53 = 53 |
+
+  Leaf selection with ties is where scikit-learn's ordering shows: a tied merge of two small pieces can form
+  a cluster that is born and dies at the same level (zero stability), which leaf selection then keeps (one
+  such cluster in blobs). A NumPy reimplementation of the equal-distance rule applied to scikit-learn's own
+  single-linkage tree gives the crate's partition exactly on all 20 fixture runs (`levelset_reference`).
+- Strength: (density level at which the row left, capped at its cluster's highest level) divided by that
+  highest level, where the highest level is the largest finite level among the cluster's own rows (points
+  leaving it and children born from it); rows leaving at infinite density (copies with core distance 0) get
+  1. scikit-learn's `max_lambdas` reads only the last contiguous run of a cluster's rows, and an infinite
+  level would give every other member 0; the `hdbscan` library sorts first, as done here.
+- Persistence: the `hdbscan` library's `cluster_persistence_`, stability divided by size times the largest
+  finite density level of the tree, in [0, 1] (1 for infinite stability).
+- **Many copies of one row.** A row with at least `min_samples` identical copies has core distance 0, its
+  copies leave at infinite density and its cluster has infinite stability; excess of mass then prefers it
+  and every sibling over their parents, and the clustering fragments. This is exact HDBSCAN: scikit-learn on
+  the uncollapsed rows does the same (blobs with every 150th row repeated 12 times: 25 clusters and 1,551
+  noise of 2,365 rows, against 7 and 127 without copies), and the crate matches its own uncollapsed run row
+  for row. With 137-copy groups in real data (ruling R7) this will matter; the remedy (for example counting
+  a node's own weight at most `min_samples` - 1 in its core distance) breaks equality with exact HDBSCAN on
+  the uncollapsed rows and is a decision for the owner or S7.
+- Determinism: Prim's next node is the smallest (distance, id); the parallel scan reduces by that key, and
+  edges are sorted by (distance, a, b), so the result is the same at any thread count (tested at 1 and 8).
