@@ -1,0 +1,108 @@
+# Topic maps: using the engine
+
+This crate turns embedding vectors into a topic map. You supply the vectors (and, for keywords, term ids); it never
+embeds text and never labels topics with a language model. This guide is for the program that calls it: a search engine
+indexing documents day by day, or a one-off analysis.
+
+## The eight steps
+
+`topic_map` runs all of this in one call; each step is also a public function if you want to run it yourself.
+
+1. **Guards** (`Vectors::new`): rows with NaN or infinity, zero or constant vectors (cosine) are excluded and reported;
+   exact duplicates are collapsed with a weight. Nothing here fails the run; a wrong buffer length is `Error::Shape`.
+2. **Plan** (`plan`): from n, d, the machine's RAM and cores and your time budget, decides the reduction, the kNN
+   method, how many rows to fit and the HDBSCAN path. Every decision is a note in the report.
+3. **Reduce** (`reduce`): Matryoshka truncation, only when the plan needs it and you declared the model's sizes in
+   `Hints::matryoshka_dims`.
+4. **kNN graph** (`knn_graph`): exact up to 30,000 rows, partitioned above.
+5. **Layout** (`layout`): a 2-D map for display, and a 5-D layout of the same graph as the space HDBSCAN runs in.
+6. **HDBSCAN** (`hdbscan`): clusters, membership strength and persistence. Rows in no cluster are `Label::Noise`.
+7. **Tree and representatives** (`centroids`, `topic_tree`, `representatives`): the Ward tree over the clusters (by
+   default 50 groups and 10 categories above them) and the five most typical, varied rows of each cluster.
+8. **Model** (`MapModel`): everything `place` needs to put new rows on this map.
+
+Keywords (`keywords`) and topic segments (`segment`) are separate calls: keywords take term ids per row and the
+labels; segments take one transcript's passage vectors, in order.
+
+## Reading the result
+
+`TopicMap` has one entry per input row where it is per row: `map` (2-D coordinates; NaN and `Layout::get` is `None` for
+excluded rows), `clustering.labels` (`Label::Cluster(id)`, `Noise`, `Excluded`), `clustering.strength`, `tree`,
+`representatives`, `model` and `report`. The report holds the input report (counts per exclusion reason, which rows
+were collapsed onto which), the plan with its notes, and `Origin::{Fitted, Placed, Excluded}` per row.
+
+Check `report.input` first. If many rows were excluded (`counts`), the embedding job that produced the vectors is the
+problem. If `degenerate` is set (fewer than k + 1 distinct kept rows) every kept row is noise at the origin and there
+is no tree; the call still succeeds.
+
+## What to persist
+
+- **Per row:** label (cluster id, noise or excluded), strength, map coordinates. These are the engine's data, stored in
+  whatever format it uses.
+- **The model:** `tm.model.into_parts()` gives plain arrays (`ModelParts`) to store; `MapModel::from_parts` checks
+  every length and range when you load it back. It holds the reduction, the cells, the fitted rows' coordinates,
+  labels, strengths and the topic tree parents.
+- **Not the model's vectors:** `place` takes the fitted working vectors back from you (`fitted: &Vectors`). With no
+  reduction and no sampling they are the input itself; otherwise they are the rows marked `Origin::Fitted`, in row
+  order, truncated with the plan's reduction. Truncation is a prefix, so the stored full vectors are enough.
+- **The seed.** The same input, parameters and seed give the same bytes at any thread count, so a rebuild is
+  reproducible.
+
+## Placing daily items, and when to rebuild
+
+A day's new items need not trigger a rebuild. `place(&model, &fitted, &new, &PlaceParams::default(), &control)` puts
+each new row on the fitted map and gives it a label, a strength and a place on the 2-D map, using only that row and the
+model: placing batch A then B gives the same bytes as placing them together. Placed rows never move fitted rows.
+
+Each call returns a `Drift`; add the batches with `Drift::merge` and call `staleness(&model, &total, &thresholds)`.
+It returns three measures and a recommendation:
+
+| Measure | Rises when |
+|---|---|
+| `placed_share` | Placed rows are a large part of the map. |
+| `noise_gap` | New material fits no cluster (noise share of placed rows minus the fit's). |
+| `distance_ratio` | New rows land far from any fitted row. |
+
+A rebuild is also recommended whenever the embedding model, the metric, the input dimension or the reduction changed
+(`StalenessThresholds::current` against `MapModel::setup()`). The three thresholds have **no default**: eval E5 sets
+them (`docs/SCALE.md`, eval results). Until then the measures are reported without a verdict: choose thresholds from your own data
+and watch all three; `rebuild_recommended` is set only by thresholds you give (or a hard reason).
+After a rebuild, store the new model and start the drift total from zero.
+
+Placing is also how the engine scales: when the plan says the rows do not fit, `topic_map` fits on a sample and places
+the rest (`docs/SCALE.md`).
+
+## The input report
+
+`Vectors::report()` (and `TopicMap::report.input`) lists each excluded row with its reason (`NonFinite`, `ZeroNorm`,
+`Constant`), the collapsed duplicates (`duplicate_of`: row, representative), counts per reason, and `degenerate`.
+Exact duplicates are always collapsed; near duplicates only when you set `KnnParams::dup_eps` above 0 (default 0, until
+eval E4). Posts that differ by a few characters have the same effect as exact duplicates once there are more than k of
+them, so watch for rows whose neighbours are at distance 0 after rounding.
+
+## Advice for noisy data
+
+- **Cosine for text embeddings.** Pass `Metric::Cosine`; the engine normalises as it needs to.
+- **Noise is normal.** On a corpus of short questions, 35 to 40% of rows are noise at `min_cluster_size` 10; that is
+  honest, not a failure. Do not tune it away.
+- **`min_cluster_size` sets how many clusters.** Clusters are about 8 to 8.6 times `min_cluster_size` rows each on the
+  measured corpus, so about n / (8 x min_cluster_size) clusters. 10 gives fine topics (the default, BERTopic's); 25
+  gives fewer, more reproducible ones with the least noise; larger values give broad topics.
+- **Excess of mass (default) over leaf.** Leaf gives 25 to 30% more clusters but leaves half the rows as noise.
+- **Reposts and templates.** Heavy repeats are collapsed; with 137 copies of one title the rows still count in cluster
+  sizes. A group of identical rows with no other neighbours is not a cluster by itself by default
+  (`CoreWeights::OwnOnce`; `All` makes it one).
+- **Check stability.** Run two seeds and call `compare`: adjusted Rand index over clustered rows is typically 0.93 to 0.95
+  and over all rows (noise as a class) 0.6 on real question data. Large drops mean the parameters are on a knife edge.
+- **Keywords need your tokens.** `keywords` works on term ids from your own tokeniser; `TermIds::from_texts` is a
+  simple fallback (lower-case, split on non-alphanumerics, your stop list).
+- **Clustering the 2-D map directly is worse** than the default 5-D layout (about 2.5 times less reproducible across
+  seeds); keep `ClusterSpace::Layout`. See `docs/ALGORITHMS.md`, part 7.
+- **Transcripts and long documents.** Embed passages of 300 to 400 words in order and call `segment`; the defaults
+  (`window` 1, `cutoff` -1, `min_len` 2) were fixed on 126 podcast episodes (`docs/ALGORITHMS.md`, part 11).
+- **Private data.** Everything runs locally; the crate makes no network call and prints nothing.
+
+## Examples
+
+`examples/quickstart.rs` (vectors to labels), `topic_map.rs` (files in, TSV out; `plot.py` draws the map),
+`segments.rs`, `stability.rs`, `place.rs` (fit half, place half, drift), `plan.rs` and `progress_cancel.rs`.

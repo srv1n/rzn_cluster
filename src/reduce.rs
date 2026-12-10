@@ -93,6 +93,17 @@ impl Reduced {
 /// is the same at any thread count. Fails with [`Error::InvalidParam`] when `Truncate(m)` has `m` of 0 or
 /// above the input dimension, [`Error::Empty`] for an input with no rows, [`Error::Alloc`] when the copy
 /// does not fit, and [`Error::Cancelled`].
+///
+/// ```
+/// use rzn_cluster::{Control, Metric, Reduction, Vectors, reduce};
+/// let data = [3.0f32, 4.0, 9.0, 0.0, 6.0, 8.0, 9.0, 9.0];
+/// let v = Vectors::new(&data, 4, Metric::Cosine).unwrap();
+/// let r = reduce(&v, &Reduction::Truncate(2), &Control::default()).unwrap();
+/// assert_eq!(r.dim(), 2);
+/// assert_eq!(r.len(), 2);
+/// // The first two values of each row, re-normalised to unit length: (3, 4) / 5.
+/// assert!((r.as_slice()[0] - 0.6).abs() < 1e-6);
+/// ```
 pub fn reduce(v: &Vectors, r: &Reduction, c: &Control) -> Result<Reduced> {
     let (n, dim) = (v.len(), v.dim());
     let m = match *r {

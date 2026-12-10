@@ -1,12 +1,4 @@
-//! Topic maps from embedding vectors, in pure Rust with no system libraries.
-//!
-//! The v1 rewrite is specified in `docs/SPEC-v1-fable.md` and lands story by story. Available so far:
-//! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, and the steps:
-//! [`kmeans`], [`knn_graph`], [`reduce`] (Matryoshka truncation), [`hdbscan`] (exact and graph paths),
-//! [`segment`], [`compare`], [`keywords`], [`layout`], [`centroids`], [`topic_tree`], [`representatives`], and
-//! placing new rows on a fitted map with [`place`] and [`staleness`]. The whole pipeline is one call,
-//! [`topic_map`], following a [`plan`] made for the machine ([`Machine::detect`] measures RAM and cores).
-
+#![doc = include_str!("../README.md")]
 // Parts of the foundation that the next stories (k-means, kNN) call are not used yet.
 #![allow(dead_code)]
 

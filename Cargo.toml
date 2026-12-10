@@ -11,7 +11,7 @@ repository = "https://github.com/srv1n/rzn_cluster"
 documentation = "https://docs.rs/rzn_cluster"
 keywords = ["clustering", "umap", "hdbscan", "embeddings", "knn"]
 categories = ["algorithms", "science"]
-exclude = [".github/*", "probe/*", "tests/reference/*.py"]
+exclude = [".github/*", ".agents/*", ".claude/*", ".tusker/*", "probe/*", "docs/system/*", "AGENTS.md", "CLAUDE.md", "tests/reference/**/*.py"]
 
 [dependencies]
 matrixmultiply = "0.3.11"

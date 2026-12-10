@@ -165,6 +165,17 @@ impl KnnGraph {
     /// input row ids (`u32::MAX` for an empty slot) and distances. Lists are read for each kept row;
     /// neighbours that are excluded rows or the row itself are dropped, collapsed duplicates count as their
     /// representative, and each list is sorted by (distance, id).
+    ///
+    /// ```
+    /// use rzn_cluster::{KnnGraph, Metric, Vectors};
+    /// let v = Vectors::new(&[0.0f32, 0.0, 1.0, 0.0, 5.0, 5.0], 2, Metric::Euclidean).unwrap();
+    /// // Row 0's neighbours are rows 1 and 2, and so on (k = 2).
+    /// let ids = [1u32, 2, 0, 2, 1, 0];
+    /// let dist = [1.0f32, 50.0, 1.0, 41.0, 41.0, 50.0];
+    /// let g = KnnGraph::from_parts(&v, 2, &ids, &dist).unwrap();
+    /// assert_eq!(g.k(), 2);
+    /// assert_eq!(g.len(), 3);
+    /// ```
     pub fn from_parts(v: &Vectors, k: usize, ids: &[u32], distances: &[f32]) -> Result<KnnGraph> {
         if k == 0 {
             return invalid("k", "must be at least 1");
