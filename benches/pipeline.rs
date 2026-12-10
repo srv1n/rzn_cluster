@@ -12,7 +12,8 @@
 //! `cargo bench --bench pipeline -- hdbscan <file> [auto|exact|graph] [min_cluster_size]`
 //! `cargo bench --bench pipeline -- reduce <n> <d> <m>`                truncation of a generated n x d set
 //! `cargo bench --bench pipeline -- check <n> <d>`                     checksums of the generated set
-//! `cargo bench --bench pipeline -- layout <n> <d>`                    the 2-D map and the 5-D layout alone
+//! `cargo bench --bench pipeline -- layout <n> <d> [out5]`             the 2-D map and the 5-D layout alone;
+//!                                                                      `out5` saves the 5-D layout (raw f32)
 //!
 //! `<file>` is a raw `f32` file with the one-line header `f32 <rows> <cols>`.
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -391,7 +392,7 @@ fn reduce_run(n: usize, d: usize, m: usize) {
     }
 }
 
-fn layouts(n: usize, d: usize) {
+fn layouts(n: usize, d: usize, out5: Option<&str>) {
     let data = generate(n, d, 2000);
     let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
     let t = Instant::now();
@@ -403,6 +404,12 @@ fn layouts(n: usize, d: usize) {
         let out = layout(&v, &g, &lp, &Control::default()).unwrap();
         let s: f64 = out.coords.iter().map(|&x| x as f64).sum();
         println!("layout dim {}: {:.2} s, checksum {s:.6} (load {l})", lp.dim, t.elapsed().as_secs_f64());
+        if let (5, Some(path)) = (lp.dim, out5) {
+            let mut bytes = format!("f32 {n} 5\n").into_bytes();
+            out.coords.iter().for_each(|x| bytes.extend_from_slice(&x.to_le_bytes()));
+            std::fs::write(path, bytes).unwrap();
+            println!("5-D layout written to {path}");
+        }
     }
 }
 
@@ -426,8 +433,8 @@ fn main() {
         Some("kmeans") => kmeans_rounds(num(1, 100_000), num(2, 768), num(3, 1000), num(4, 6)),
         Some("hdbscan") => hdbscan_file(&a[1], a.get(2).map_or("auto", String::as_str), num(3, 10)),
         Some("reduce") => reduce_run(num(1, 1_000_000), num(2, 768), num(3, 256)),
-        Some("layout") => layouts(num(1, 1_000_000), num(2, 32)),
+        Some("layout") => layouts(num(1, 1_000_000), num(2, 32), a.get(3).map(String::as_str)),
         Some("check") => check(num(1, 1000), num(2, 768)),
-        _ => println!("usage: map | knn | kmeans | hdbscan | reduce | check (see the file's header)"),
+        _ => println!("usage: map | knn | kmeans | hdbscan | reduce | check | layout (see the file's header)"),
     }
 }
