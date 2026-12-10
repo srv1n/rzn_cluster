@@ -1,0 +1,55 @@
+16:41  up 13 days,  9:59, 23 users, load averages: 19.75 14.15 11.35
+mode own rayon threads 8 MATMUL_NUM_THREADS None
+hand loop + rayon                        best   2923 ms    53 GFLOP/s   median   2964 ms    52 GFLOP/s
+matrixmultiply own threads               best    910 ms   169 GFLOP/s   median    940 ms   163 GFLOP/s
+gemm 0.19 own threads (Rayon)            best    605 ms   254 GFLOP/s   median    656 ms   234 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 1024            best    640 ms   240 GFLOP/s   median    863 ms   178 GFLOP/s
+gemm 0.19 blocks of 1024                 best    637 ms   241 GFLOP/s   median    898 ms   171 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 256             best    692 ms   222 GFLOP/s   median    961 ms   160 GFLOP/s
+gemm 0.19 blocks of 256                  best    559 ms   275 GFLOP/s   median    643 ms   239 GFLOP/s
+16:42  up 13 days, 10 hrs, 23 users, load averages: 20.35 15.93 12.27
+mode own rayon threads 8 MATMUL_NUM_THREADS None
+hand loop + rayon                        best   1855 ms    83 GFLOP/s   median   2140 ms    72 GFLOP/s
+matrixmultiply own threads               best   1203 ms   128 GFLOP/s   median   1448 ms   106 GFLOP/s
+gemm 0.19 own threads (Rayon)            best    851 ms   180 GFLOP/s   median   1114 ms   138 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 1024            best   1118 ms   137 GFLOP/s   median   1302 ms   118 GFLOP/s
+gemm 0.19 blocks of 1024                 best    720 ms   213 GFLOP/s   median    827 ms   186 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 256             best    652 ms   236 GFLOP/s   median    713 ms   215 GFLOP/s
+gemm 0.19 blocks of 256                  best    596 ms   258 GFLOP/s   median    729 ms   211 GFLOP/s
+16:43  up 13 days, 10:01, 23 users, load averages: 21.67 18.05 13.44
+mode own rayon threads 8 MATMUL_NUM_THREADS None
+hand loop + rayon                        best   2024 ms    76 GFLOP/s   median   2120 ms    72 GFLOP/s
+matrixmultiply own threads               best    710 ms   216 GFLOP/s   median    775 ms   198 GFLOP/s
+gemm 0.19 own threads (Rayon)            best    540 ms   285 GFLOP/s   median    644 ms   239 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 1024            best    451 ms   341 GFLOP/s   median    498 ms   308 GFLOP/s
+gemm 0.19 blocks of 1024                 best    441 ms   348 GFLOP/s   median    446 ms   345 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 256             best    470 ms   327 GFLOP/s   median    543 ms   283 GFLOP/s
+gemm 0.19 blocks of 256                  best    542 ms   284 GFLOP/s   median    637 ms   241 GFLOP/s
+16:44  up 13 days, 10:02, 23 users, load averages: 21.14 18.91 14.07
+mode own rayon threads 8 MATMUL_NUM_THREADS None
+hand loop + rayon                        best   1238 ms   124 GFLOP/s   median   1433 ms   107 GFLOP/s
+matrixmultiply own threads               best    634 ms   242 GFLOP/s   median    677 ms   227 GFLOP/s
+gemm 0.19 own threads (Rayon)            best    535 ms   287 GFLOP/s   median    639 ms   240 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 1024            best    570 ms   269 GFLOP/s   median    705 ms   218 GFLOP/s
+gemm 0.19 blocks of 1024                 best    480 ms   320 GFLOP/s   median    518 ms   296 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 256             best    444 ms   346 GFLOP/s   median    483 ms   318 GFLOP/s
+gemm 0.19 blocks of 256                  best    648 ms   237 GFLOP/s   median    676 ms   227 GFLOP/s
+16:45  up 13 days, 10:03, 23 users, load averages: 18.16 18.79 14.33
+mode own rayon threads 8 MATMUL_NUM_THREADS None
+hand loop + rayon                        best   1071 ms   143 GFLOP/s   median   1187 ms   129 GFLOP/s
+matrixmultiply own threads               best    605 ms   254 GFLOP/s   median    647 ms   237 GFLOP/s
+gemm 0.19 own threads (Rayon)            best    413 ms   372 GFLOP/s   median    425 ms   361 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 1024            best    529 ms   290 GFLOP/s   median    567 ms   271 GFLOP/s
+gemm 0.19 blocks of 1024                 best    516 ms   297 GFLOP/s   median    634 ms   242 GFLOP/s
+mode blocks rayon threads 8 MATMUL_NUM_THREADS Some("1")
+matrixmultiply blocks of 256             best    454 ms   338 GFLOP/s   median    502 ms   306 GFLOP/s
+gemm 0.19 blocks of 256                  best    439 ms   350 GFLOP/s   median    462 ms   333 GFLOP/s
