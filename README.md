@@ -47,8 +47,10 @@ For every text, find the 15 or so texts closest to it. That gives a web where ea
 neighbours. This is the **nearest-neighbour graph** (kNN graph).
 
 Checking every pair is too slow for a million texts: that is half a trillion distances. So the library first sorts the
-texts into rough buckets and compares each text only with the buckets near it. It finds about 93 to 99 out of every
-100 true neighbours, depending on the data, in a small part of the time.
+texts into rough buckets and compares each text only with the nearest buckets. That gives each text a first guess at
+its neighbours. Then it improves the guesses the way people find friends: your friends' friends are likely to be your
+friends too. A few rounds of checking friends of friends (the method is called NN-Descent) finds about 98 to 99 out of
+every 100 true neighbours on real data, in a small part of the time.
 
 ### Step 2: draw the map
 
@@ -161,7 +163,7 @@ These were measured on an 8-core x86 server (Hetzner cx43, 16 GB of RAM). Full t
 
 | Data | Texts | Numbers per text | Whole pipeline | Groups found |
 |---|---|---|---|---|
-| DBpedia articles, OpenAI text-embedding-3-large | 1,000,000 | 1,536 | about 6 minutes | 1,018 |
+| DBpedia articles, OpenAI text-embedding-3-large | 1,000,000 | 1,536 | about 6 minutes | 997 |
 | arXiv abstracts, InstructorXL | 2,254,000 | 768 | about 17 minutes | 1,822 |
 
 The library itself uses about 630 bytes of memory per text on top of the input.
