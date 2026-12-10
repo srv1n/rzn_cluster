@@ -1,62 +1,246 @@
-# Algorithm notes and measurements
+# Algorithms
 
-## S10: Topic segments
+One section per part of the engine. Each has the paper (or the technique's source), where this crate differs from the
+reference implementation and why, the parameters (with defaults), and the measurements that fixed them. Section
+numbers `2.x` and `6.x` refer to `docs/SPEC-v1-fable.md`; its section 12 (owner rulings) overrides earlier text.
+Timings and memory tables are in `docs/PERFORMANCE.md`; input that does not fit in memory is in `docs/SCALE.md`.
 
-Implementation: `src/segment.rs` (TextTiling on passage embeddings, spec 2.9). Reference: an independent NumPy version in `tests/reference/segment/make_reference.py` (float64, direct window means). `tests/segment.rs::boundaries_match_numpy_reference` compares 4 transcripts times 8 parameter sets (32 runs; bad rows, exact duplicates, bad first and last rows, `max_len` splits included) and requires identical boundaries.
+| # | Part | Code |
+|---|---|---|
+| 1 | Input guards | `src/guard.rs`, `src/data.rs` |
+| 2 | Matrix-multiply kernel | `src/linalg.rs` |
+| 3 | K-means | `src/kmeans.rs` |
+| 4 | kNN graph | `src/knn.rs` |
+| 5 | Reduction | `src/reduce.rs` |
+| 6 | Layout | `src/layout/` |
+| 7 | HDBSCAN | `src/hdbscan/` |
+| 8 | Centroids and topic tree | `src/tree.rs` |
+| 9 | Representatives | `src/describe.rs` |
+| 10 | Keywords | `src/keywords.rs` |
+| 11 | Topic segments | `src/segment.rs` |
+| 12 | Compare two runs | `src/compare.rs` |
+| 13 | Placing new rows and staleness | `src/place/` |
+| 14 | Planner, `topic_map` and the control audit | `src/plan.rs`, `src/topic_map.rs` |
 
-Choices the spec left open: windows are cut short at the ends of the transcript; "nearest peak" stops where the walk stops rising (strictly); the standard deviation is the population one; a gap needs depth above 1e-9 as well as above the cutoff rule (identical passages otherwise give rounding noise as depth); `min_len` and `max_len` count kept passages; when two candidate boundaries are closer than `min_len` the deeper one wins (ties to the earlier gap), and a boundary closer than `min_len` to either end is dropped. Excluded rows (2.11) are skipped and never start a segment; exact duplicates are kept in place. Rows are compared as unit vectors under either metric.
+Every long function takes a `Control` (seed, cancel flag, progress callback). The same input, parameters and seed give
+the same bytes at any thread count on one machine; every part below says how it keeps that.
 
-### Quality evaluation
+## 1. Input guards (`guard.rs`, spec 2.11)
 
-Data: 126 Lex Fridman episodes, 10,622 passages (about 340 words each, packed inside creator chapters, so a passage never straddles a chapter), 18.8 creator chapters per episode on average (episodes under 6 passages dropped; none was). 768-dimension EmbeddingGemma 2 vectors, two sets: the "Clustering" prompt and the "Document" prompt. Truth: a boundary wherever the creator chapter changes between consecutive passages. This data is private; only aggregate numbers are recorded here. Reproduce with `cargo test --release --test segment -- --ignored --nocapture quality` (reads `RZN_SEGMENT_DATA`, default the path of the experiment folder).
+### Paper
 
-Metrics: Pk (Beeferman and others 1999) and WindowDiff (Pevzner and Hearst 2002), both with k = half the mean true segment length of the episode (floored at 1 passage), averaged over episodes; lower is better. Baselines: equal-length splitting into the same number of segments the method produced (the fair comparison), into the true number of segments, and one segment.
+None; the rules follow documented advice. `umap-learn` on its own `unique` option: more duplicates than `n_neighbors`
+"can have the identical data points lying in different regions of your space. It also violates the definition of a
+metric". scikit-learn on DBSCAN: compress the data "by removing exact duplicates".
 
-Protocol: even-numbered episodes tune, odd-numbered episodes are held out. Sweep: window 1, 2, 3, 4, 6; cutoff -2 to 1 in steps of 0.5; min_len 1, 2, 3, 4, 6; score = mean of Pk and WindowDiff averaged over both embedding sets on the tuning half.
+### Where it differs from the reference implementation, and why
 
-Best setting per window (score, lower is better): window 1 0.2634 (cutoff -1, min_len 2); window 2 0.2800; window 3 0.2820; window 4 0.2936; window 6 0.2976. Larger windows lose here because the passages are already long (340 words) and chapters are short (about 4.5 passages); window 1 still uses the depth rule against both neighbouring peaks, so it is not a plain threshold on adjacent similarity.
+The references fail or silently proceed on bad rows; this crate excludes and reports them (owner's ruling: bad
+vectors do not fail the run). One parallel pass before anything else.
 
-Fixed from this run: `window` 1, `cutoff` -1.0 (a gap must be one standard deviation deeper than the mean depth), `min_len` 2, no `max_len`. The method then produces about 13 segments per episode against 18.8 true chapters.
+| Reason | Test | Applies to | Treatment |
+|---|---|---|---|
+| `NonFinite` | Any NaN or infinity in the row, or a norm too large for `f32`. | Always | Excluded. |
+| `ZeroNorm` | Norm at most `f32::EPSILON` times the median row norm. | Cosine | Excluded. |
+| `Constant` | Largest minus smallest component at most `f32::EPSILON` times the largest magnitude (the signature of a failed embedding call). | Cosine, dim at least 2 | Excluded. |
+| `ExactDuplicate` | Bytes equal to an earlier kept row (hash, then compare). | Always | Collapsed onto the first occurrence, which gains weight 1. |
+| `NearDuplicate` | Distance to an earlier kept row at most `dup_eps`, read off the kNN graph. | `dup_eps > 0` | Collapsed the same way, then neighbour lists that lost entries are searched again against kept rows only. |
 
-| Embeddings | Set | Segments per episode | Method Pk | Method WindowDiff | Equal-length, same count Pk / WD | Equal-length, true count Pk / WD | One segment Pk / WD |
-|---|---|---|---|---|---|---|---|
-| Document | tuning half | 14.2 | 0.256 | 0.264 | 0.444 / 0.447 | 0.458 / 0.460 | 0.352 / 0.352 |
-| Document | held out | 13.7 | 0.252 | 0.260 | 0.436 / 0.437 | 0.462 / 0.467 | 0.361 / 0.361 |
-| Clustering | tuning half | 13.2 | 0.263 | 0.270 | 0.439 / 0.442 | 0.458 / 0.460 | 0.352 / 0.352 |
-| Clustering | held out | 12.7 | 0.289 | 0.296 | 0.432 / 0.433 | 0.462 / 0.467 | 0.361 / 0.361 |
+`ZeroNorm` and `Constant` are not applied to Euclidean input (the origin and the diagonal are ordinary points there).
+Duplicates are collapsed with a weight rather than kept (more than k identical rows fill each other's neighbour lists;
+in HDBSCAN their core distance is 0 and they form a clique cut off from everything else) or dropped (a topic made of
+reposts would lose its mass). The weight counts in k-means sums, centroids, HDBSCAN core distances and cluster sizes,
+not in the layout (part 6). The wrong flat-buffer length is `Error::Shape`, the one data condition that still fails.
+Fewer than k + 1 distinct kept rows is degenerate: `topic_map` and `place` return every kept row as `Noise` at (0, 0).
 
-Result: on held-out episodes the method beats equal-length splitting on both metrics, by 0.14 to 0.18 absolute (about 34 to 42 percent lower error), and beats the single-segment baseline by 0.07 to 0.11. The earlier spec default (window 3, cutoff 0.5, min_len 3) was clearly worse (held-out Pk 0.334 to 0.343, about 20 segments per episode), so the fixed defaults matter. Absolute error is moderate (Pk about 0.25 to 0.29): chapters are short and creator chapter cuts are not always where the embedding changes. Document-prompt vectors segment a little better than Clustering-prompt vectors. Timing context: the sweep ran on a machine at load average 60 to 70.
+What each row gets in every output: an excluded row is `Label::Excluded`, NaN coordinates (`Layout::get` is `None`),
+strength 0, never counted, never a representative, skipped by `segment`, dropped from both runs by `compare`; a
+collapsed duplicate takes its representative's label, coordinates and strength and counts through the weight.
 
-## S11: compare two runs (`compare.rs`, spec 2.10)
+### Parameters
 
-- Adjusted Rand index (Hubert and Arabie 1985) from the sorted list of (class in A, class in B) pairs, so the
-  contingency table is never built as a matrix and no hash map is used. Noise is one class of its own in
-  each run; a second index drops rows that are noise in either run. Sums are exact integers (`u128`).
-- Rows excluded in either run are dropped from both before anything is scored; noise fractions and cluster
-  sizes are over the scored rows.
-- For each cluster of A: the cluster of B with the highest Jaccard overlap, ties to the lowest id, `None`
-  when no cluster of B shares a row. No one-to-one matching, so splits and merges show as they are.
-- `Labels::from_labels` (in `data.rs`) builds `Labels` from stored `Label`s so callers can compare runs
-  they kept from earlier.
-- Reference: `sklearn.metrics.adjusted_rand_score`, fixtures in `tests/reference/compare/`; the largest
-  difference over five cases is 5.6e-17 (bar 1e-9).
+`dup_eps` of `KnnParams`: default 0 (exact duplicates only) until eval E4 sets it; the report still counts neighbours
+at distance 0 after rounding, so the size of the problem is visible from the first run (ruling R7: exact duplicates
+are collapsed in v1). `InputReport` holds `rows`, `kept`, per-reason counts, the excluded rows with reasons, the
+`duplicate_of` pairs and `degenerate`.
 
-## S9: keywords (`keywords.rs`, spec 2.8)
+## 2. Matrix-multiply kernel (`linalg.rs`, spec 2.2)
 
-- Class TF-IDF as in BERTopic's `ClassTfidfTransformer` with default settings: score of term t in cluster c =
-  (count of t in c / tokens in c) x ln(1 + A / count of t over all clusters), with A the mean token count per
-  cluster. Noise and excluded rows are not a class and are not counted. Ties go to the lower term id.
-- Input is term ids in a borrowed CSR (`TermDocs`). `TermIds::from_texts` is the helper for `&str` documents
-  (lower-case, split on non-alphanumerics, stop list; ids by first appearance).
-- No cluster-by-term matrix: one pass for per-term totals and per-cluster token counts, then each cluster is
-  counted in a per-thread `u64` array of vocabulary size and cleared through the list of terms it touched. Memory
-  is O(vocabulary x threads) plus the output.
-- Reference: `bertopic` is not installed, so `tests/reference/keywords/make_keywords.py` reimplements its
-  published `ClassTfidfTransformer` formula in numpy. Top 10 ids identical; all 3,093 non-zero scores agree.
-- 1M documents x 20 tokens, 1,000 clusters, 50,000 terms, 8 threads: 0.19 s, peak extra heap 5.9 MB against
-  195 MB for a matrix of `u32` counts (M1 Pro, load average 70 to 110 from other jobs).
+### Paper
 
-## S6: exact HDBSCAN, weighted (`hdbscan/`, spec 2.6)
+None. Everything heavy in high dimensions is dot products of a block of rows against a block of rows (k-means
+assignment, exact kNN, kNN inside cells, the layout's start, centroids); one function does it, then distances come
+from dots and stored norms.
+
+### Where it differs from the reference implementation, and why
+
+The kernel is `matrixmultiply` 0.3.11 called single-threaded on one block of at most 1,024 rows; the crate's own Rayon
+loop runs blocks in parallel. Measured on the M1 Pro with `probe/gemm` (100k by 768 against 1,000, `f32`):
+
+| Threads | Hand loop | `matrixmultiply` 0.3.11 | `gemm` 0.18.2 | numpy on Accelerate |
+|---|---|---|---|---|
+| 1 | 24 GFLOP/s | 85 | 94 | not run |
+| 4 | 83 | 166 | 297 | not run |
+| 8 (default) | 151 | 273 | 537 | 1,683 to 2,132 |
+
+Per thread `gemm` and `matrixmultiply` are within 10%; the gap at 8 threads is `matrixmultiply` capping its own pool
+at 4 threads, not a slower kernel. The hand loop is 3.5 to 3.9 times slower per thread and stays as the test oracle.
+Block-level parallelism gives one threading model, results that do not depend on thread count, and a cancel and
+progress check between blocks; one big multi-threaded call per step would tie the result bits to the thread count and
+cannot be cancelled mid-call. `unsafe` is confined to this file.
+
+### Parameters
+
+None; block sizes are constants (1,024-row blocks, 4,096-row candidate cells).
+
+## 3. K-means (`kmeans.rs`, spec 2.3)
+
+### Paper
+
+Lloyd (1982); greedy k-means++ seeding (Arthur and Vassilvitskii 2007; scikit-learn's variant with `2 + ln k` trials
+per centroid); spherical k-means under cosine (Dhillon and Modha 2001).
+
+### Where it differs from the reference implementation, and why
+
+- Assignment is one kernel call per block. Centroid sums are taken in `f64`, one Rayon task per slice of dimensions,
+  each summing rows in a fixed order, so the result does not depend on thread count.
+- Weighted by duplicate counts. One run by default (`n_init` 1, scikit-learn's 10 would only add time); empty
+  clusters are re-seeded with the point farthest from its centroid. For partitioning (part 4) it trains on a seeded
+  sample for a fixed small number of rounds with cheap random seeding.
+- Held to the 2 to 4 times range of scikit-learn's speed, not strict parity (ruling R6). Not chosen: `linfa-clustering`
+  (needs `ndarray`, `f64` copies, 10 restarts) and mini-batch k-means (Sculley 2010; sampling for training saves the
+  same with less code).
+
+### Parameters
+
+`KMeansParams { k: 8, max_iter: 300, tol: 1e-4 (times the mean per-dimension variance, scikit-learn's rule),
+n_init: 1, init: None }`.
+
+## 4. kNN graph (`knn.rs`, spec 2.4)
+
+### Paper
+
+Exact search by blocked dot products. Above `exact_below`, a partitioned join: k-means cells (part 3), each row
+searched exactly against its own cell and its nearest cells, then one pass of neighbours-of-neighbours refinement
+(NN-Descent, Dong, Charikar and Li 2011, used once). Published precedent: cuML's UMAP uses brute-force kNN up to 50,000
+rows and partitions larger data "at the cost of accuracy".
+
+### Where it differs from the reference implementation, and why
+
+`umap-learn` uses NN-Descent for the whole graph. Its inner loop is scattered single dot products (the hand-loop speed
+class of part 2) and its parallel updates are non-deterministic (cuML's documentation says so). The partitioned join
+reuses the kernel and k-means the crate needs anyway. Cells over 4 times the mean size are split with 2-means so one
+dense blob of near-duplicates cannot make the join quadratic. One Rayon task owns one cell, no locking, ties break on
+id: same bytes at any thread count. The cell assignment is kept in the graph value (and its centroids, for `place`).
+The refinement pass (open question 9.1) lifts recall by 0.11 to 0.14 at the same probe count; numbers in
+`docs/PERFORMANCE.md`, S3. `KnnGraph::from_parts` takes a caller's own neighbours and skips this step.
+
+### Parameters
+
+`KnnParams { k: 15, method: Auto, exact_below: 30,000, cells: None (cell_factor 1.0 times sqrt of the kept rows),
+probes: 8, dup_eps: 0.0, refine: 1 }`. The recall bar (at k = 15, at least 0.90 against the exact graph) and the
+choice of defaults are measured in `docs/PERFORMANCE.md`, S3.
+
+## 5. Reduction (`reduce.rs`, spec 2.12 and rulings R2, R4, P1)
+
+### Paper
+
+Matryoshka representation learning (Kusupati and others 2022): the first m values of the embedding are themselves an
+embedding. The survey of options and the decision are in `docs/SCALE.md`.
+
+### Where it differs from the reference implementation, and why
+
+There is no reference. `Reduction::Truncate(m)` keeps the first m values of each row and re-normalises under cosine
+(ruling R2: truncation is the reduction; PCA is not in v1). It is one sequential copy pass, the same at any thread
+count; excluded rows stay excluded and row ids are those of the original input. `place` needs no stored reduced copy
+(ruling R8): truncation is a prefix of the stored vectors, and new rows go through the model's reduction.
+
+### Parameters
+
+`Reduction::None` or `Truncate(m)` with `1 <= m <= dim`. The planner chooses m (rule 4, `min_dim` 256 provisional
+until eval E1).
+
+## 6. Layout (`src/layout/`, spec 2.5)
+
+### Paper
+
+UMAP (McInnes, Healy and Melville 2018); the PCA start by randomised subspace iteration (Halko, Martinsson and Tropp
+2011); Adam (Kingma and Ba 2015) as the optional optimiser.
+
+### Where it differs from the reference implementation, and why
+
+Four parts; reference `umap-learn` 0.6.0 (its default
+`compatibility_layout` path), fixtures from `tests/reference/layout/make_layout_fixtures.py`.
+
+| Part | File | Same as `umap-learn` | Different, and why |
+|---|---|---|---|
+| Fuzzy graph | `fuzzy.rs` | `smooth_knn_dist` (binary search to `log2` of the neighbour count, 64 steps, tolerance 1e-5, `sigma` floor 1e-3 of the mean distance, `local_connectivity` 1) and `compute_membership_strengths`; symmetrised with `w + wᵀ − w∘wᵀ` in `f32`. | A `KnnGraph` does not list the point itself; `umap-learn` does. So the crate's `k = 15` is `umap-learn`'s `n_neighbors = 16`, and the target is `log2(k + 1)`. Means include the point at distance 0, as there. |
+| Curve | `curve.rs` | Same target (300 points on `[0, 3 spread]`), least squares from (1, 1). | Levenberg-Marquardt with the exact Jacobian instead of scipy's `curve_fit`; about 40 lines, no dependency. |
+| Start | `init.rs` | Scaled as a PCA start there: largest coordinate 10, Gaussian noise 1e-4, each axis mapped to [0, 10]. | Top components by randomised subspace iteration (Halko, Martinsson and Tropp 2011; 8 extra vectors, 4 iterations) on the block kernel; not the spectral start (spec 2.5 table). Components beyond the input's rank or dimension start as noise. |
+| Optimiser | `optimize.rs` | Attraction and repulsion gradients, clip at 4, 5 negative samples per sampled edge, edges below `max / epochs` never sampled, linear step decay, 500 epochs up to 10,000 nodes and 200 above. | One epoch at a time: each point reads the previous epoch's positions and writes only its own (`uwot`'s `batch = TRUE`); an undirected edge pulls each end once per sample (both directions are in the graph), where `umap-learn` moves both ends for each direction. The sampling schedule is a function of the epoch (`floor((n + 1) w / max) > floor(n w / max)`), not a stored counter, so an edge costs 8 bytes. Random numbers come from the stream for (seed, stage, point, epoch). Same bytes at 1 and 8 threads. |
+
+**Optimiser (open question 9.3).** Both plain steps (`Optimizer::Sgd`, `umap-learn`'s gradients, clip and
+linear decay) and Adam (`Optimizer::Adam`, `umap-learn` 0.6's constants, step schedule and soft-clipped
+repulsion) are implemented; plain steps are the default. Plain steps are stable under the per-epoch scheme
+and pass every bar; Adam is neither clearly better nor clearly worse (better trustworthiness at 200 epochs
+on 1M overlapping topics and on breast cancer, worse on digits, at 100k and at 500 epochs on 1M), at the
+same cost per epoch. 200 epochs at 1M are not converged: 500 plain epochs raise sampled trustworthiness
+by 0.013. Numbers in `docs/PERFORMANCE.md`, section S5.
+
+**Weights of collapsed duplicates are not used by the layout.** The map shows distinct points. The fuzzy
+graph is a per-point local metric and a copy of a point adds no distance to it; pulling a node's neighbours
+harder because it stands for many rows would drag them into it, so a topic of reposts would shrink to a dot.
+Weights count where mass matters (k-means, HDBSCAN core distances and cluster sizes). The PCA start is
+unweighted for the same reason. Collapsed rows take their representative's coordinates; excluded rows get
+NaN (ruling R5).
+
+**For later stories (crate-internal).** `fuzzy::bandwidth(dists, k, global_mean)` and `fuzzy::membership`
+give a new row's weights from its k distances (S12, `place`); `curve::fit(min_dist, spread)` the curve;
+`optimize::run(Problem { head, tail: Some(fitted), graph, max_weight, keys, dim }, ...)` runs epochs with
+the reference points fixed, negatives drawn from them, and each moving point's random stream keyed by
+`keys` (a hash of the row's bytes for `place`).
+
+### Parameters
+
+`LayoutParams { dim: 2, min_dist: 0.1, spread: 1.0, epochs: None (500 up to 10,000 nodes, 200 above), learning_rate:
+1.0, repulsion: 1.0, negative_samples: 5, optimizer: Sgd }`. The clustering space uses `dim: 5, min_dist: 0.0` (part 7).
+
+### Measurements
+
+
+**Bars (spec 6.2)**, `cargo test --release` (`tests/layout.rs`, `src/layout/tests.rs`):
+
+| Bar | Result |
+|---|---|
+| Fuzzy graph within 1e-4 of `fuzzy_simplicial_set` on the same kNN | digits (36,614 edges) and cosine (95,286 edges): identical edge sets, every weight bit-identical (difference 0). |
+| Curve within 1e-3 of `find_ab_params` | 36 pairs (`min_dist` 0 to 0.99 `spread`, `spread` 0.5 to 3): worst difference 3.2e-6 in `a`, 4.6e-6 in `b`. |
+| Trustworthiness at 15 and 15-NN accuracy on the 2-D map at least `umap-learn`'s minus 0.02 (medians over seeds 0 to 4; each seed at least `umap-learn`'s worst minus 0.02) | See the table below. |
+
+| Data (rows by dims, metric) | Trustworthiness, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) | 15-NN accuracy, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) |
+|---|---|---|---|---|
+| digits (1,797 by 64, Euclidean) | 0.9874 / 0.9865 | 0.9872; 0.9873 | 0.9878 / 0.9866 | 0.9872; 0.9878 |
+| cosine (4,000 by 128, cosine, 12 directions) | 0.9658 / 0.9661 | 0.9657; 0.9656 | 1.0000 / 1.0000 | 1.0000; 1.0000 |
+| breast cancer (569 by 30, standardised, Euclidean) | 0.9259 / 0.9286 | 0.9200; 0.9221 | 0.9561 / 0.9543 | 0.9578; 0.9578 |
+
+20 Newsgroups needs a sentence-embedding model; neither the model nor the data set is cached on this
+machine (no network download was made), so the second public data set is scikit-learn's bundled breast
+cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
+`sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
+15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
+
+
+## 7. HDBSCAN (`hdbscan/`, spec 2.6)
+
+### Paper
+
+Campello, Moulavi and Sander 2013 (the hierarchy, level sets, stability); McInnes and Healy 2017 (the accelerated
+implementation, excess of mass and leaf selection); the graph path follows the idea of running the same tree code on a
+kNN graph, with the exact cross-piece search of cuSLINK (Sao and Chung).
+
+### Where it differs from the reference implementation, and why
+
+The exact path (formerly S6):
+
 
 - Layout: `mst.rs` (weighted core distances, Prim over all pairs), `tree.rs` (edges to clusters: hierarchy,
   condensed tree, stability, selection, strengths, persistence), `mod.rs` (parameters, `hdbscan`, mapping
@@ -112,63 +296,163 @@ Result: on held-out episodes the method beats equal-length splitting on both met
 - Determinism: Prim's next node is the smallest (distance, id); the parallel scan reduces by that key, and
   edges are sorted by (distance, a, b), so the result is the same at any thread count (tested at 1 and 8).
 
-## S5: layout (`src/layout/`, spec 2.5)
 
-UMAP (McInnes, Healy and Melville 2018) in four parts; reference `umap-learn` 0.6.0 (its default
-`compatibility_layout` path), fixtures from `tests/reference/layout/make_layout_fixtures.py`.
+The graph path (formerly S7):
 
-| Part | File | Same as `umap-learn` | Different, and why |
+
+- `HdbscanParams::path`: `Auto` (default) clusters exactly up to `exact_below` kept rows (default 30,000,
+  planner rule 7) and over a kNN graph above; `Exact` and `Graph` force one. `graph_neighbors` (default 2 times
+  `min_samples`, at least `min_samples - 1`) and `graph_knn` (default `Auto`: the kNN step's own exact or
+  partitioned choice) set the graph.
+- Steps (`graph.rs`): `knn_graph` of the points; core distance of each node from its sorted list
+  (`mst::core_of`, weighted); mutual-reachability weight `max(core a, core b, d)` on every kNN edge; Kruskal
+  (sort by (weight, a, b), union-find); the tree goes to the S6 code (`tree::clusters_from_edges`) unchanged.
+  Same bytes at 1 and 8 threads (tested with the partitioned kNN).
+- **Pieces are joined at their exact distance, not at infinite distance (a change from spec 2.6).** Spec 2.6
+  joined the pieces a kNN graph leaves apart at infinite distance, on the reasoning that this only changes
+  merges farther apart than every kNN edge. Measured, it changes the selection: a piece joined at infinity is
+  a child of the root born at density 0, so its stability gains its size times the density at which exact
+  HDBSCAN would have joined it, and excess of mass keeps the whole piece instead of the clusters inside it.
+  On the 30,000-point 5-D mixture (2 pieces at every k from 10 to 40) it gave 2 clusters against the exact
+  path's 38, ARI 0.005; on digits 2-D (`min_cluster_size` 25, `min_samples` 5) ARI 0.9475. More neighbours
+  do not help (the pieces are real gaps), so the bar failed at up to 4 times `min_samples` neighbours.
+  `join_experiment` (`src/hdbscan/graph_tests.rs`) compared three joins on every fixture: at infinity
+  (spec), at the true nearest cross-piece edges (the kNN edges plus the exact tree), and every piece at the
+  forest's largest edge (a cheap guess). Only the true edges gave ARI 1.0000 everywhere; the guess gave 0.83
+  on digits 2-D. So `join.rs` finds them: Boruvka's algorithm over pieces, each round taking every piece's
+  lightest mutual-reachability edge to any other piece, found by a branch-and-bound nearest-neighbour search
+  in a k-d tree (leaves of 16, split at the median of the widest axis) that skips subtrees lying wholly in
+  the searching node's piece and subtrees whose box, or smallest core distance, is already farther than the
+  piece's best edge. The edges are exact, so with an exact kNN graph only edges inside a piece can differ
+  from the exact tree. About 270 lines; it runs only when the graph has more than one piece; in high
+  dimensions the box bound prunes little and the search approaches all pairs per round. This is the
+  cuSLINK cross-component search the spec set aside as "more code"; the spec's other fallback, dual-tree
+  Boruvka over the whole input, was not needed because the kNN edges inside pieces already meet the bar.
+- **Bar (spec 6.2)**, `graph_path_bar` in `src/hdbscan/graph_tests.rs` (`cargo test --release`), at the default
+  2 times `min_samples` neighbours, with both the exact and the partitioned kNN graph, three settings each
+  (defaults; `min_cluster_size` 25 with `min_samples` 5; leaf), on blobs (2,200), moons (1,600), digits
+  2-D and 5-D (1,797), a 30,000-point 5-D mixture of 40 Gaussians and a 20,000-point 5-D layout (`min_dist`
+  0) of a 32-D mixture of 40 topics: worst ARI against the exact path **0.9998** (mixture, `min_samples` 5),
+  every other run 1.0000; worst spanning-tree weight **1.000153** times exact (digits 2-D). Pieces joined:
+  1 (blobs, moons), 11 to 16 (digits), 2 (mixture), 40 (layout). The same through the public function on the
+  four S6 fixtures: `graph_path_matches_exact` in `tests/hdbscan_graph.rs`.
+- **Neighbour count** (`neighbor_sweep`, exact kNN, worst over the fixtures and settings above):
+
+  | Neighbours | Worst ARI | Worst weight ratio |
+  |---|---|---|
+  | 1 times `min_samples` | 0.9762 (digits 2-D leaf) | 1.00090 |
+  | **2 times (default)** | **0.9998** | **1.00015** |
+  | 3 times | 1.0000 | 1.00000 |
+  | 4 times | 1.0000 | 1.00000 |
+
+- **On real data**: the parenting questions' 5-D layout (160,837 nodes, below) clustered both ways at
+  defaults (`CoreWeights::All`): exact 39.3 s, graph path 1.2 s (both under load 15 to 40); 1,912 clusters
+  each, noise 60,952 against 60,932 rows, **ARI 0.9996, weight ratio 1.000367**; its 20-NN graph had 98
+  pieces. The 2-D map: exact 33.4 s, 1,535 clusters each, ARI 0.9999, weight ratio 1.000104 (16 pieces).
+- Cost: the layout kNN dominates. Neighbours scale with `min_samples`, and the kNN step's refinement pass
+  (S3) is quadratic in k per row, so on the 160,837-node layout the whole call took 1.2 to 2.4 s at
+  `min_cluster_size` 10 (k = 20), about 5 s at 25, 14 to 23 s at 50 and 46 to 54 s at 100 (k = 200).
+
+
+#### Duplicate weights in core distances (`CoreWeights`)
+
+S6 left one question open: a node with at least `min_samples` copies has core distance 0, so its cluster has
+infinite stability and excess of mass breaks up every cluster above it. Three rules, all with cluster sizes
+and stability counting every row:
+
+- `All`: copies count in every core distance, the node's own included. Equal to exact HDBSCAN on the
+  uncollapsed rows (the duplicate-weight bar of 6.2 tests this rule explicitly).
+- `OwnOnce` (**default**): a node's own copies count as one row for its own core distance; its neighbours'
+  copies count in full.
+- `Distinct`: no copies count in core distances (density over distinct points).
+
+| Data | `All` | `OwnOnce` | `Distinct` |
 |---|---|---|---|
-| Fuzzy graph | `fuzzy.rs` | `smooth_knn_dist` (binary search to `log2` of the neighbour count, 64 steps, tolerance 1e-5, `sigma` floor 1e-3 of the mean distance, `local_connectivity` 1) and `compute_membership_strengths`; symmetrised with `w + wᵀ − w∘wᵀ` in `f32`. | A `KnnGraph` does not list the point itself; `umap-learn` does. So the crate's `k = 15` is `umap-learn`'s `n_neighbors = 16`, and the target is `log2(k + 1)`. Means include the point at distance 0, as there. |
-| Curve | `curve.rs` | Same target (300 points on `[0, 3 spread]`), least squares from (1, 1). | Levenberg-Marquardt with the exact Jacobian instead of scipy's `curve_fit`; about 40 lines, no dependency. |
-| Start | `init.rs` | Scaled as a PCA start there: largest coordinate 10, Gaussian noise 1e-4, each axis mapped to [0, 10]. | Top components by randomised subspace iteration (Halko, Martinsson and Tropp 2011; 8 extra vectors, 4 iterations) on the block kernel; not the spectral start (spec 2.5 table). Components beyond the input's rank or dimension start as noise. |
-| Optimiser | `optimize.rs` | Attraction and repulsion gradients, clip at 4, 5 negative samples per sampled edge, edges below `max / epochs` never sampled, linear step decay, 500 epochs up to 10,000 nodes and 200 above. | One epoch at a time: each point reads the previous epoch's positions and writes only its own (`uwot`'s `batch = TRUE`); an undirected edge pulls each end once per sample (both directions are in the graph), where `umap-learn` moves both ends for each direction. The sampling schedule is a function of the epoch (`floor((n + 1) w / max) > floor(n w / max)`), not a stored counter, so an edge costs 8 bytes. Random numbers come from the stream for (seed, stage, point, epoch). Same bytes at 1 and 8 threads. |
+| blobs + 11 copies of every 150th row (2,365 rows; 7 clusters, 132 noise without copies) | 24 clusters, 1,557 noise, ARI 0.105 against no copies | 7 clusters, 144 noise, ARI 0.9998 | 7, 143, ARI 1.0000 |
+| Parenting 5-D, EOM, mean of 3 seeds | 1,918 clusters, noise 37.9%, seed ARI 0.621 (0.947 without noise) | 1,890, 37.5%, 0.622 (0.945) | 1,873, 37.1%, 0.624 (0.939) |
+| Parenting 2-D, EOM, mean of 3 seeds | 1,587, 35.5%, 0.247 (0.769) | 1,558, 35.2%, 0.244 (0.770) | 1,543, 35.0%, 0.251 (0.803) |
 
-**Optimiser (open question 9.3).** Both plain steps (`Optimizer::Sgd`, `umap-learn`'s gradients, clip and
-linear decay) and Adam (`Optimizer::Adam`, `umap-learn` 0.6's constants, step schedule and soft-clipped
-repulsion) are implemented; plain steps are the default. Plain steps are stable under the per-epoch scheme
-and pass every bar; Adam is neither clearly better nor clearly worse (better trustworthiness at 200 epochs
-on 1M overlapping topics and on breast cancer, worse on digits, at 100k and at 500 epochs on 1M), at the
-same cost per epoch. 200 epochs at 1M are not converged: 500 plain epochs raise sampled trustworthiness
-by 0.013. Numbers in `docs/PERFORMANCE.md`, section S5.
+On the parenting vectors 1,814 rows collapse onto 1,045 nodes, the heaviest of weight 48 (the 137 copies of
+one title are not all byte-identical vectors), and only 13 nodes reach `min_samples` 10, so the rule moves
+1.5% of the clusters and 0.4 points of noise; on the blobs case it decides whether the clustering survives.
+`OwnOnce` is the default: it removes the infinite-stability spike (a repeated row is as dense as its
+surroundings) while the copies still weigh as neighbours in other rows' density and in cluster sizes, which
+`Distinct` drops; the two are within seed noise of each other on the parenting runs. Consequence: a group of
+identical rows with no other neighbours is not a cluster by itself under `OwnOnce` (it is under `All`), and
+the result no longer equals HDBSCAN on the uncollapsed rows; callers who need that set `All`.
 
-**Weights of collapsed duplicates are not used by the layout.** The map shows distinct points. The fuzzy
-graph is a per-point local metric and a copy of a point adds no distance to it; pulling a node's neighbours
-harder because it stands for many rows would drag them into it, so a topic of reposts would shrink to a dot.
-Weights count where mass matters (k-means, HDBSCAN core distances and cluster sizes). The PCA start is
-unweighted for the same reason. Collapsed rows take their representative's coordinates; excluded rows get
-NaN (ruling R5).
+### Parameters
 
-**For later stories (crate-internal).** `fuzzy::bandwidth(dists, k, global_mean)` and `fuzzy::membership`
-give a new row's weights from its k distances (S12, `place`); `curve::fit(min_dist, spread)` the curve;
-`optimize::run(Problem { head, tail: Some(fitted), graph, max_weight, keys, dim }, ...)` runs epochs with
-the reference points fixed, negatives drawn from them, and each moving point's random stream keyed by
-`keys` (a hash of the row's bytes for `place`).
+`HdbscanParams { min_cluster_size: 10, min_samples: None (min_cluster_size), selection: ExcessOfMass, path: Auto,
+exact_below: 30,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
+core_weights: OwnOnce }`. The choices of the clustering space, of excess of mass, of `min_cluster_size` and of
+`CoreWeights` are measured below.
 
-**Bars (spec 6.2)**, `cargo test --release` (`tests/layout.rs`, `src/layout/tests.rs`):
+### Measurements
 
-| Bar | Result |
-|---|---|
-| Fuzzy graph within 1e-4 of `fuzzy_simplicial_set` on the same kNN | digits (36,614 edges) and cosine (95,286 edges): identical edge sets, every weight bit-identical (difference 0). |
-| Curve within 1e-3 of `find_ab_params` | 36 pairs (`min_dist` 0 to 0.99 `spread`, `spread` 0.5 to 3): worst difference 3.2e-6 in `a`, 4.6e-6 in `b`. |
-| Trustworthiness at 15 and 15-NN accuracy on the 2-D map at least `umap-learn`'s minus 0.02 (medians over seeds 0 to 4; each seed at least `umap-learn`'s worst minus 0.02) | See the table below. |
 
-| Data (rows by dims, metric) | Trustworthiness, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) | 15-NN accuracy, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) |
-|---|---|---|---|---|
-| digits (1,797 by 64, Euclidean) | 0.9874 / 0.9865 | 0.9872; 0.9873 | 0.9878 / 0.9866 | 0.9872; 0.9878 |
-| cosine (4,000 by 128, cosine, 12 directions) | 0.9658 / 0.9661 | 0.9657; 0.9656 | 1.0000 / 1.0000 | 1.0000; 1.0000 |
-| breast cancer (569 by 30, standardised, Euclidean) | 0.9259 / 0.9286 | 0.9200; 0.9221 | 0.9561 / 0.9543 | 0.9578; 0.9578 |
+#### The clustering space (question 9.2): 5-D layout against the 2-D map
 
-20 Newsgroups needs a sentence-embedding model; neither the model nor the data set is cached on this
-machine (no network download was made), so the second public data set is scikit-learn's bundled breast
-cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
-`sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
-15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
+Data: the parenting questions, 162,651 by 768, EmbeddingGemma 2, cosine (private; only aggregates here).
+Pipeline: `knn_graph` (defaults, k 15, partitioned; one graph with seed 0, 20.8 s) then `layout` with seed 0,
+1 or 2 into either a 5-D layout with `min_dist` 0 or the 2-D map with defaults (`min_dist` 0.1), then
+`hdbscan` on the layout's points (graph path, `min_cluster_size` 10). Seed ARI is `compare` between each pair
+of seeds (three pairs), noise as one class and then over rows clustered in both. Input-space neighbour
+agreement: of the clustered rows' 15 nearest neighbours in the original 768-D space, the share in the same
+cluster (a check against the vectors themselves, independent of the space clustered). Command:
+`RZN_S7_DATA=<questions.f32> cargo test --release --test hdbscan_graph -- --ignored --nocapture
+clustering_space` (10 Dec 2026, M1 Pro, load 6 to 40).
 
-## S8: centroids, topic tree, representatives
+| `OwnOnce`, `min_cluster_size` 10 | Clusters (3 seeds) | Noise | Largest cluster | Neighbour agreement | Seed ARI | Seed ARI without noise |
+|---|---|---|---|---|---|---|
+| **5-D, `min_dist` 0, EOM** | 1,883 / 1,889 / 1,899 | 37.0 / 37.6 / 37.9% | 1.1% | 0.714 / 0.710 / 0.709 | **0.613 / 0.631 / 0.621** | **0.934 / 0.950 / 0.952** |
+| 5-D, leaf | 2,392 / 2,376 / 2,379 | 54.0 / 54.1 / 54.3% | 0.2% | 0.596 / 0.593 / 0.590 | 0.576 / 0.571 / 0.582 | 0.962 / 0.964 / 0.961 |
+| 2-D, `min_dist` 0.1, EOM | 1,501 / 1,596 / 1,576 | 33.4 / 36.4 / 35.8% | 2.1% | 0.662 / 0.637 / 0.639 | 0.240 / 0.242 / 0.251 | 0.787 / 0.744 / 0.779 |
+| 2-D, leaf | 2,324 / 2,350 / 2,342 | 58.5 / 59.2 / 59.0% | 0.1% | 0.409 / 0.405 / 0.407 | 0.225 / 0.226 / 0.223 | 0.810 / 0.819 / 0.817 |
+
+**Default: the 5-D layout with `min_dist` 0** (spec 2.6 as written; the 2-D map stays for display). Clustering
+the 2-D map is two and a half times less reproducible across seeds (ARI 0.24 against 0.62; 0.74 to 0.79
+against 0.93 to 0.95 on rows clustered in both runs) and agrees less with the original vectors (0.64 to 0.66
+against 0.71). It has about 2 points less noise and about 330 fewer clusters, with a largest cluster twice as
+big: the map's tearing and merging decides which rows group, and it does so differently each seed. The 5-D
+layout's 20-NN graph has 92 to 98 pieces, the map's 16 to 27; the graph path joins them exactly (above).
+
+#### Excess of mass or leaf, and `min_cluster_size` (question 9.4)
+
+Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
+
+| `min_cluster_size` | EOM clusters | EOM noise | EOM seed ARI (without noise) | Leaf clusters | Leaf noise | Leaf seed ARI (without noise) | Agreement EOM / leaf |
+|---|---|---|---|---|---|---|---|
+| 10 | 1,883 to 1,899 | 37.0 to 37.9% | 0.61 to 0.63 (0.93 to 0.95) | 2,376 to 2,392 | 54.0 to 54.3% | 0.57 to 0.58 (0.96) | 0.71 / 0.59 |
+| 25 | 739 to 759 | 29.7 to 31.3% | 0.69 to 0.72 (0.97 to 0.99) | 958 to 975 | 52.0 to 52.5% | 0.69 (0.98) | 0.81 / 0.72 |
+| 50 | 381 to 405 | 29.9 to 33.9% | 0.70 to 0.79 (0.90 to 0.98) | 495 to 503 | 50.3 to 53.1% | 0.74 to 0.76 (0.98) | 0.83 / 0.77 |
+| 100 | 194 to 204 | 32.4 to 34.0% | 0.76 to 0.82 (0.90 to 0.97) | 257 to 259 | 51.6 to 52.2% | 0.78 to 0.81 (0.99) | 0.85 / 0.79 |
+
+- "Hundreds of small clusters" needs no special selection: excess of mass at `min_cluster_size` 10 already
+  gives about 1,900 clusters on 160,837 rows. The count follows `min_cluster_size` closely: rows per cluster
+  are 8.0 to 8.6 times `min_cluster_size` at every setting (85, 214, 412, 804), so a caller who wants about m
+  clusters from n rows can set `min_cluster_size` near n / (8 m); a rule like this belongs in the planner
+  (S13) and should be re-measured on the other corpora (E-evals) before it is fixed.
+- Leaf selection gives 25 to 30% more clusters but leaves half of the rows as noise at every size, and
+  agrees less with the original vectors; its clustered rows are slightly more reproducible. **Excess of mass
+  stays the default.**
+- Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
+  noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
+  tree from these clusters; whether it should scale with n is left to the planner with the rule above.
+
+
+## 8. Centroids and topic tree (`tree.rs`, spec 2.7)
+
+### Paper
+
+Ward (1963); the nearest-neighbour chain algorithm (Murtagh 1983); the Lance-Williams recurrence (Lance and Williams
+1967); scipy's `linkage` conventions for heights.
+
+### Where it differs from the reference implementation, and why
 
 Code: `src/tree.rs`, `src/describe.rs`; tests: `tests/tree.rs` (representative tests are there too);
 reference: `tests/reference/tree/`.
+
 
 **Centroids.** Per cluster, the mean of its kept rows in `f64`, each row weighted by its duplicate count
 (spec 2.11), rows normalised first and the mean re-normalised under cosine. A collapsed duplicate is not
@@ -203,7 +487,23 @@ observations, not weighted centroids, so the reference (`make_tree_fixtures.py`)
 
 (The fixtures store heights as `f32`, which is the 5e-8 floor.)
 
-**Representatives.** Greedy maximal marginal relevance (Carbonell and Goldstein 1998) per cluster: first
+### Parameters
+
+`centroids(v, labels)`; `topic_tree(centroids, level_sizes)` with `level_sizes` strictly decreasing (default in
+`TopicMapParams`: `[50, 10]`); `MAX_TREE_CLUSTERS` 10,000.
+
+## 9. Representatives (`describe.rs`, spec 2.8)
+
+### Paper
+
+Maximal marginal relevance (Carbonell and Goldstein 1998).
+
+### Where it differs from the reference implementation, and why
+
+There is no reference implementation of this selection; it is the greedy MMR rule as described below.
+
+
+Greedy per cluster: first
 pick = nearest the centroid, then `sim(x, centroid) - diversity * max sim(x, picked)`, ties to the lowest
 row id. Candidates are the kept rows themselves: never an excluded row, never a collapsed duplicate (the row
 standing for a group may be picked). `random` further members come from the cluster's remaining candidates
@@ -240,7 +540,114 @@ similarity to the centroid also drops by 0.01. At 0.3 the k = 1,000 run still sh
 concentrated (the five nearest rows already have pairwise cosine 0.98), so the useful range of the penalty is
 narrow. Re-check when S7's HDBSCAN labels are available; the sweep is one run per k.
 
-## S12: placing new rows and staleness (`src/place/`, spec 2.13)
+
+### Parameters
+
+`RepresentativeParams { per_cluster: 5, diversity: 0.5, random: 0 }`.
+
+## 10. Keywords (`keywords.rs`, spec 2.8)
+
+### Paper
+
+Class-based TF-IDF (Grootendorst 2022, BERTopic).
+
+### Where it differs from the reference implementation, and why
+
+
+- Class TF-IDF as in BERTopic's `ClassTfidfTransformer` with default settings: score of term t in cluster c =
+  (count of t in c / tokens in c) x ln(1 + A / count of t over all clusters), with A the mean token count per
+  cluster. Noise and excluded rows are not a class and are not counted. Ties go to the lower term id.
+- Input is term ids in a borrowed CSR (`TermDocs`). `TermIds::from_texts` is the helper for `&str` documents
+  (lower-case, split on non-alphanumerics, stop list; ids by first appearance).
+- No cluster-by-term matrix: one pass for per-term totals and per-cluster token counts, then each cluster is
+  counted in a per-thread `u64` array of vocabulary size and cleared through the list of terms it touched. Memory
+  is O(vocabulary x threads) plus the output.
+- Reference: `bertopic` is not installed, so `tests/reference/keywords/make_keywords.py` reimplements its
+  published `ClassTfidfTransformer` formula in numpy. Top 10 ids identical; all 3,093 non-zero scores agree.
+- 1M documents x 20 tokens, 1,000 clusters, 50,000 terms, 8 threads: 0.19 s, peak extra heap 5.9 MB against
+  195 MB for a matrix of `u32` counts (M1 Pro, load average 70 to 110 from other jobs).
+
+
+### Parameters
+
+`KeywordParams { top_k: 10 }`.
+
+## 11. Topic segments (`segment.rs`, spec 2.9)
+
+### Paper
+
+TextTiling (Hearst 1997) on passage embeddings; evaluation by Pk (Beeferman and others 1999) and WindowDiff (Pevzner
+and Hearst 2002).
+
+### Where it differs from the reference implementation, and why
+
+
+Implementation: `src/segment.rs`. Reference: an independent NumPy version in `tests/reference/segment/make_reference.py` (float64, direct window means). `tests/segment.rs::boundaries_match_numpy_reference` compares 4 transcripts times 8 parameter sets (32 runs; bad rows, exact duplicates, bad first and last rows, `max_len` splits included) and requires identical boundaries.
+
+Choices the spec left open: windows are cut short at the ends of the transcript; "nearest peak" stops where the walk stops rising (strictly); the standard deviation is the population one; a gap needs depth above 1e-9 as well as above the cutoff rule (identical passages otherwise give rounding noise as depth); `min_len` and `max_len` count kept passages; when two candidate boundaries are closer than `min_len` the deeper one wins (ties to the earlier gap), and a boundary closer than `min_len` to either end is dropped. Excluded rows (2.11) are skipped and never start a segment; exact duplicates are kept in place. Rows are compared as unit vectors under either metric.
+
+### Parameters
+
+`SegmentParams { window: 1, cutoff: -1.0, min_len: 2, max_len: None }`, fixed on the evaluation below.
+
+### Measurements
+
+
+Data: 126 Lex Fridman episodes, 10,622 passages (about 340 words each, packed inside creator chapters, so a passage never straddles a chapter), 18.8 creator chapters per episode on average (episodes under 6 passages dropped; none was). 768-dimension EmbeddingGemma 2 vectors, two sets: the "Clustering" prompt and the "Document" prompt. Truth: a boundary wherever the creator chapter changes between consecutive passages. This data is private; only aggregate numbers are recorded here. Reproduce with `cargo test --release --test segment -- --ignored --nocapture quality` (reads `RZN_SEGMENT_DATA`, default the path of the experiment folder).
+
+Metrics: Pk (Beeferman and others 1999) and WindowDiff (Pevzner and Hearst 2002), both with k = half the mean true segment length of the episode (floored at 1 passage), averaged over episodes; lower is better. Baselines: equal-length splitting into the same number of segments the method produced (the fair comparison), into the true number of segments, and one segment.
+
+Protocol: even-numbered episodes tune, odd-numbered episodes are held out. Sweep: window 1, 2, 3, 4, 6; cutoff -2 to 1 in steps of 0.5; min_len 1, 2, 3, 4, 6; score = mean of Pk and WindowDiff averaged over both embedding sets on the tuning half.
+
+Best setting per window (score, lower is better): window 1 0.2634 (cutoff -1, min_len 2); window 2 0.2800; window 3 0.2820; window 4 0.2936; window 6 0.2976. Larger windows lose here because the passages are already long (340 words) and chapters are short (about 4.5 passages); window 1 still uses the depth rule against both neighbouring peaks, so it is not a plain threshold on adjacent similarity.
+
+Fixed from this run: `window` 1, `cutoff` -1.0 (a gap must be one standard deviation deeper than the mean depth), `min_len` 2, no `max_len`. The method then produces about 13 segments per episode against 18.8 true chapters.
+
+| Embeddings | Set | Segments per episode | Method Pk | Method WindowDiff | Equal-length, same count Pk / WD | Equal-length, true count Pk / WD | One segment Pk / WD |
+|---|---|---|---|---|---|---|---|
+| Document | tuning half | 14.2 | 0.256 | 0.264 | 0.444 / 0.447 | 0.458 / 0.460 | 0.352 / 0.352 |
+| Document | held out | 13.7 | 0.252 | 0.260 | 0.436 / 0.437 | 0.462 / 0.467 | 0.361 / 0.361 |
+| Clustering | tuning half | 13.2 | 0.263 | 0.270 | 0.439 / 0.442 | 0.458 / 0.460 | 0.352 / 0.352 |
+| Clustering | held out | 12.7 | 0.289 | 0.296 | 0.432 / 0.433 | 0.462 / 0.467 | 0.361 / 0.361 |
+
+Result: on held-out episodes the method beats equal-length splitting on both metrics, by 0.14 to 0.18 absolute (about 34 to 42 percent lower error), and beats the single-segment baseline by 0.07 to 0.11. The earlier spec default (window 3, cutoff 0.5, min_len 3) was clearly worse (held-out Pk 0.334 to 0.343, about 20 segments per episode), so the fixed defaults matter. Absolute error is moderate (Pk about 0.25 to 0.29): chapters are short and creator chapter cuts are not always where the embedding changes. Document-prompt vectors segment a little better than Clustering-prompt vectors. Timing context: the sweep ran on a machine at load average 60 to 70.
+
+
+## 12. Compare two runs (`compare.rs`, spec 2.10)
+
+### Paper
+
+Adjusted Rand index (Hubert and Arabie 1985); Jaccard overlap.
+
+### Where it differs from the reference implementation, and why
+
+
+- Adjusted Rand index (Hubert and Arabie 1985) from the sorted list of (class in A, class in B) pairs, so the
+  contingency table is never built as a matrix and no hash map is used. Noise is one class of its own in
+  each run; a second index drops rows that are noise in either run. Sums are exact integers (`u128`).
+- Rows excluded in either run are dropped from both before anything is scored; noise fractions and cluster
+  sizes are over the scored rows.
+- For each cluster of A: the cluster of B with the highest Jaccard overlap, ties to the lowest id, `None`
+  when no cluster of B shares a row. No one-to-one matching, so splits and merges show as they are.
+- `Labels::from_labels` (in `data.rs`) builds `Labels` from stored `Label`s so callers can compare runs
+  they kept from earlier.
+- Reference: `sklearn.metrics.adjusted_rand_score`, fixtures in `tests/reference/compare/`; the largest
+  difference over five cases is 5.6e-17 (bar 1e-9).
+
+
+### Parameters
+
+None: `compare(a, b)`.
+
+## 13. Placing new rows and staleness (`src/place/`, spec 2.13)
+
+### Paper
+
+UMAP's `transform` (McInnes and others 2018, as implemented in `umap-learn` 0.6.0); the retraining advice of
+`hdbscan`'s prediction guide ("retrain your model periodically to avoid drift").
+
+### Where it differs from the reference implementation, and why
+
 
 `place(model, fitted, new, params, control)` puts new rows on a fitted map without a rebuild; reference
 `umap-learn` 0.6.0 `transform`, fixtures from `tests/reference/place/make_place_fixtures.py`.
@@ -320,140 +727,24 @@ S12) or store the graph and refine.
 The trustworthiness of placed rows uses only placed rows as queries and ranks among all rows; the Rust
 function matches the fixture script's on `umap-learn`'s maps to 1e-5.
 
-## S7: HDBSCAN graph path and the clustering space (`hdbscan/`, spec 2.6, questions 9.2 and 9.4)
 
-### Graph path
+### Parameters
 
-- `HdbscanParams::path`: `Auto` (default) clusters exactly up to `exact_below` kept rows (default 30,000,
-  planner rule 7) and over a kNN graph above; `Exact` and `Graph` force one. `graph_neighbors` (default 2 times
-  `min_samples`, at least `min_samples - 1`) and `graph_knn` (default `Auto`: the kNN step's own exact or
-  partitioned choice) set the graph.
-- Steps (`graph.rs`): `knn_graph` of the points; core distance of each node from its sorted list
-  (`mst::core_of`, weighted); mutual-reachability weight `max(core a, core b, d)` on every kNN edge; Kruskal
-  (sort by (weight, a, b), union-find); the tree goes to the S6 code (`tree::clusters_from_edges`) unchanged.
-  Same bytes at 1 and 8 threads (tested with the partitioned kNN).
-- **Pieces are joined at their exact distance, not at infinite distance (a change from spec 2.6).** Spec 2.6
-  joined the pieces a kNN graph leaves apart at infinite distance, on the reasoning that this only changes
-  merges farther apart than every kNN edge. Measured, it changes the selection: a piece joined at infinity is
-  a child of the root born at density 0, so its stability gains its size times the density at which exact
-  HDBSCAN would have joined it, and excess of mass keeps the whole piece instead of the clusters inside it.
-  On the 30,000-point 5-D mixture (2 pieces at every k from 10 to 40) it gave 2 clusters against the exact
-  path's 38, ARI 0.005; on digits 2-D (`min_cluster_size` 25, `min_samples` 5) ARI 0.9475. More neighbours
-  do not help (the pieces are real gaps), so the bar failed at up to 4 times `min_samples` neighbours.
-  `join_experiment` (`src/hdbscan/graph_tests.rs`) compared three joins on every fixture: at infinity
-  (spec), at the true nearest cross-piece edges (the kNN edges plus the exact tree), and every piece at the
-  forest's largest edge (a cheap guess). Only the true edges gave ARI 1.0000 everywhere; the guess gave 0.83
-  on digits 2-D. So `join.rs` finds them: Boruvka's algorithm over pieces, each round taking every piece's
-  lightest mutual-reachability edge to any other piece, found by a branch-and-bound nearest-neighbour search
-  in a k-d tree (leaves of 16, split at the median of the widest axis) that skips subtrees lying wholly in
-  the searching node's piece and subtrees whose box, or smallest core distance, is already farther than the
-  piece's best edge. The edges are exact, so with an exact kNN graph only edges inside a piece can differ
-  from the exact tree. About 270 lines; it runs only when the graph has more than one piece; in high
-  dimensions the box bound prunes little and the search approaches all pairs per round. This is the
-  cuSLINK cross-component search the spec set aside as "more code"; the spec's other fallback, dual-tree
-  Boruvka over the whole input, was not needed because the kNN edges inside pieces already meet the bar.
-- **Bar (spec 6.2)**, `graph_path_bar` in `src/hdbscan/graph_tests.rs` (`cargo test --release`), at the default
-  2 times `min_samples` neighbours, with both the exact and the partitioned kNN graph, three settings each
-  (defaults; `min_cluster_size` 25 with `min_samples` 5; leaf), on blobs (2,200), moons (1,600), digits
-  2-D and 5-D (1,797), a 30,000-point 5-D mixture of 40 Gaussians and a 20,000-point 5-D layout (`min_dist`
-  0) of a 32-D mixture of 40 topics: worst ARI against the exact path **0.9998** (mixture, `min_samples` 5),
-  every other run 1.0000; worst spanning-tree weight **1.000153** times exact (digits 2-D). Pieces joined:
-  1 (blobs, moons), 11 to 16 (digits), 2 (mixture), 40 (layout). The same through the public function on the
-  four S6 fixtures: `graph_path_matches_exact` in `tests/hdbscan_graph.rs`.
-- **Neighbour count** (`neighbor_sweep`, exact kNN, worst over the fixtures and settings above):
+`PlaceParams { probes: 8, far_quantile: 1.0 (provisional until eval E3), epochs: None (a third of the fit's) }`;
+`ModelParams` (layout parameters, reduction, input dimension, embedder name, `dup_eps`, tree parents);
+`StalenessThresholds` (no defaults until eval E5).
 
-  | Neighbours | Worst ARI | Worst weight ratio |
-  |---|---|---|
-  | 1 times `min_samples` | 0.9762 (digits 2-D leaf) | 1.00090 |
-  | **2 times (default)** | **0.9998** | **1.00015** |
-  | 3 times | 1.0000 | 1.00000 |
-  | 4 times | 1.0000 | 1.00000 |
+## 14. Planner, `topic_map` and the control audit (`src/plan.rs`, `src/topic_map.rs`, spec 2.14, 3, 6.3)
 
-- **On real data**: the parenting questions' 5-D layout (160,837 nodes, below) clustered both ways at
-  defaults (`CoreWeights::All`): exact 39.3 s, graph path 1.2 s (both under load 15 to 40); 1,912 clusters
-  each, noise 60,952 against 60,932 rows, **ARI 0.9996, weight ratio 1.000367**; its 20-NN graph had 98
-  pieces. The 2-D map: exact 33.4 s, 1,535 clusters each, ARI 0.9999, weight ratio 1.000104 (16 pieces).
-- Cost: the layout kNN dominates. Neighbours scale with `min_samples`, and the kNN step's refinement pass
-  (S3) is quadratic in k per row, so on the 160,837-node layout the whole call took 1.2 to 2.4 s at
-  `min_cluster_size` 10 (k = 20), about 5 s at 25, 14 to 23 s at 50 and 46 to 54 s at 100 (k = 200).
+### Paper
 
-### Duplicate weights in core distances (`CoreWeights`)
+None; the planner is a set of rules over memory and operation counts. The reasoning for each is in `docs/SCALE.md`.
 
-S6 left one question open: a node with at least `min_samples` copies has core distance 0, so its cluster has
-infinite stability and excess of mass breaks up every cluster above it. Three rules, all with cluster sizes
-and stability counting every row:
+### Where it differs from the reference implementation, and why
 
-- `All`: copies count in every core distance, the node's own included. Equal to exact HDBSCAN on the
-  uncollapsed rows (the duplicate-weight bar of 6.2 tests this rule explicitly).
-- `OwnOnce` (**default**): a node's own copies count as one row for its own core distance; its neighbours'
-  copies count in full.
-- `Distinct`: no copies count in core distances (density over distinct points).
+No reference implementation exists for the whole pipeline (BERTopic is the closest: embed, UMAP, HDBSCAN, class
+TF-IDF). Here it is one call that follows a plan, with every decision reported as a note.
 
-| Data | `All` | `OwnOnce` | `Distinct` |
-|---|---|---|---|
-| blobs + 11 copies of every 150th row (2,365 rows; 7 clusters, 132 noise without copies) | 24 clusters, 1,557 noise, ARI 0.105 against no copies | 7 clusters, 144 noise, ARI 0.9998 | 7, 143, ARI 1.0000 |
-| Parenting 5-D, EOM, mean of 3 seeds | 1,918 clusters, noise 37.9%, seed ARI 0.621 (0.947 without noise) | 1,890, 37.5%, 0.622 (0.945) | 1,873, 37.1%, 0.624 (0.939) |
-| Parenting 2-D, EOM, mean of 3 seeds | 1,587, 35.5%, 0.247 (0.769) | 1,558, 35.2%, 0.244 (0.770) | 1,543, 35.0%, 0.251 (0.803) |
-
-On the parenting vectors 1,814 rows collapse onto 1,045 nodes, the heaviest of weight 48 (the 137 copies of
-one title are not all byte-identical vectors), and only 13 nodes reach `min_samples` 10, so the rule moves
-1.5% of the clusters and 0.4 points of noise; on the blobs case it decides whether the clustering survives.
-`OwnOnce` is the default: it removes the infinite-stability spike (a repeated row is as dense as its
-surroundings) while the copies still weigh as neighbours in other rows' density and in cluster sizes, which
-`Distinct` drops; the two are within seed noise of each other on the parenting runs. Consequence: a group of
-identical rows with no other neighbours is not a cluster by itself under `OwnOnce` (it is under `All`), and
-the result no longer equals HDBSCAN on the uncollapsed rows; callers who need that set `All`.
-
-### The clustering space (question 9.2): 5-D layout against the 2-D map
-
-Data: the parenting questions, 162,651 by 768, EmbeddingGemma 2, cosine (private; only aggregates here).
-Pipeline: `knn_graph` (defaults, k 15, partitioned; one graph with seed 0, 20.8 s) then `layout` with seed 0,
-1 or 2 into either a 5-D layout with `min_dist` 0 or the 2-D map with defaults (`min_dist` 0.1), then
-`hdbscan` on the layout's points (graph path, `min_cluster_size` 10). Seed ARI is `compare` between each pair
-of seeds (three pairs), noise as one class and then over rows clustered in both. Input-space neighbour
-agreement: of the clustered rows' 15 nearest neighbours in the original 768-D space, the share in the same
-cluster (a check against the vectors themselves, independent of the space clustered). Command:
-`RZN_S7_DATA=<questions.f32> cargo test --release --test hdbscan_graph -- --ignored --nocapture
-clustering_space` (10 Dec 2026, M1 Pro, load 6 to 40).
-
-| `OwnOnce`, `min_cluster_size` 10 | Clusters (3 seeds) | Noise | Largest cluster | Neighbour agreement | Seed ARI | Seed ARI without noise |
-|---|---|---|---|---|---|---|
-| **5-D, `min_dist` 0, EOM** | 1,883 / 1,889 / 1,899 | 37.0 / 37.6 / 37.9% | 1.1% | 0.714 / 0.710 / 0.709 | **0.613 / 0.631 / 0.621** | **0.934 / 0.950 / 0.952** |
-| 5-D, leaf | 2,392 / 2,376 / 2,379 | 54.0 / 54.1 / 54.3% | 0.2% | 0.596 / 0.593 / 0.590 | 0.576 / 0.571 / 0.582 | 0.962 / 0.964 / 0.961 |
-| 2-D, `min_dist` 0.1, EOM | 1,501 / 1,596 / 1,576 | 33.4 / 36.4 / 35.8% | 2.1% | 0.662 / 0.637 / 0.639 | 0.240 / 0.242 / 0.251 | 0.787 / 0.744 / 0.779 |
-| 2-D, leaf | 2,324 / 2,350 / 2,342 | 58.5 / 59.2 / 59.0% | 0.1% | 0.409 / 0.405 / 0.407 | 0.225 / 0.226 / 0.223 | 0.810 / 0.819 / 0.817 |
-
-**Default: the 5-D layout with `min_dist` 0** (spec 2.6 as written; the 2-D map stays for display). Clustering
-the 2-D map is two and a half times less reproducible across seeds (ARI 0.24 against 0.62; 0.74 to 0.79
-against 0.93 to 0.95 on rows clustered in both runs) and agrees less with the original vectors (0.64 to 0.66
-against 0.71). It has about 2 points less noise and about 330 fewer clusters, with a largest cluster twice as
-big: the map's tearing and merging decides which rows group, and it does so differently each seed. The 5-D
-layout's 20-NN graph has 92 to 98 pieces, the map's 16 to 27; the graph path joins them exactly (above).
-
-### Excess of mass or leaf, and `min_cluster_size` (question 9.4)
-
-Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
-
-| `min_cluster_size` | EOM clusters | EOM noise | EOM seed ARI (without noise) | Leaf clusters | Leaf noise | Leaf seed ARI (without noise) | Agreement EOM / leaf |
-|---|---|---|---|---|---|---|---|
-| 10 | 1,883 to 1,899 | 37.0 to 37.9% | 0.61 to 0.63 (0.93 to 0.95) | 2,376 to 2,392 | 54.0 to 54.3% | 0.57 to 0.58 (0.96) | 0.71 / 0.59 |
-| 25 | 739 to 759 | 29.7 to 31.3% | 0.69 to 0.72 (0.97 to 0.99) | 958 to 975 | 52.0 to 52.5% | 0.69 (0.98) | 0.81 / 0.72 |
-| 50 | 381 to 405 | 29.9 to 33.9% | 0.70 to 0.79 (0.90 to 0.98) | 495 to 503 | 50.3 to 53.1% | 0.74 to 0.76 (0.98) | 0.83 / 0.77 |
-| 100 | 194 to 204 | 32.4 to 34.0% | 0.76 to 0.82 (0.90 to 0.97) | 257 to 259 | 51.6 to 52.2% | 0.78 to 0.81 (0.99) | 0.85 / 0.79 |
-
-- "Hundreds of small clusters" needs no special selection: excess of mass at `min_cluster_size` 10 already
-  gives about 1,900 clusters on 160,837 rows. The count follows `min_cluster_size` closely: rows per cluster
-  are 8.0 to 8.6 times `min_cluster_size` at every setting (85, 214, 412, 804), so a caller who wants about m
-  clusters from n rows can set `min_cluster_size` near n / (8 m); a rule like this belongs in the planner
-  (S13) and should be re-measured on the other corpora (E-evals) before it is fixed.
-- Leaf selection gives 25 to 30% more clusters but leaves half of the rows as noise at every size, and
-  agrees less with the original vectors; its clustered rows are slightly more reproducible. **Excess of mass
-  stays the default.**
-- Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
-  noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
-  tree from these clusters; whether it should scale with n is left to the planner with the rule above.
-
-## S13: planner, `topic_map` and the control audit (`src/plan.rs`, `src/topic_map.rs`, spec 2.14, 3, 6.3)
 
 **Machine (ruling R3).** `Machine::detect(ram_cap)` measures total RAM and cores with no dependency and no
 `unsafe`: cores from `std::thread::available_parallelism` (it honours affinity and cgroup CPU quotas on Linux,
@@ -552,3 +843,10 @@ parameter at `usize::MAX` in `knn_graph` (`k + 1`), `hdbscan` (`graph_neighbors 
 (`probes + 1`) and `staleness` (`fit_rows + placed`): saturating arithmetic. Shared files: `Degenerate::TooFewRows`
 (`guard.rs`), `TopicTree: Default` (`tree.rs`), `LayoutParams::validate` and `place::merged_report` made
 crate-visible.
+
+
+### Parameters
+
+`TopicMapParams` (every field is documented in rustdoc): `knn`, `map`, `cluster_space` (default a 5-D layout with
+`min_dist` 0), `hdbscan`, `level_sizes: [50, 10]`, `representatives`, `place`, `embedder`, `plan`, `machine`,
+`ram_cap`, `budget`, `hints`, `neighbors`. `PlanLimits` holds the planner's thresholds (listed in `docs/SCALE.md`).

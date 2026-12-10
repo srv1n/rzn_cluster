@@ -82,6 +82,13 @@ impl Machine {
 /// - Other platforms: `None`.
 ///
 /// No `unsafe` and no dependency: a file read on Linux, a child process elsewhere.
+///
+/// ```
+/// match rzn_cluster::total_ram() {
+///     Some(bytes) => assert!(bytes > 0),
+///     None => {} // an unsupported platform: pass `ram_cap` to `Machine::detect`
+/// }
+/// ```
 pub fn total_ram() -> Option<u64> {
     os_ram().filter(|&b| b > 0)
 }
@@ -145,6 +152,13 @@ fn os_ram() -> Option<u64> {
 /// Times the matrix-multiply kernel as the crate runs it (single-threaded calls on 1,024-row blocks of
 /// 768 values, in parallel on the current Rayon pool) for about a fifth of a second and returns the rate
 /// in GFLOP/s. The best of three timed rounds after one warm-up. 0 if the kernel failed.
+///
+/// ```
+/// let gflops = rzn_cluster::calibrate();
+/// assert!(gflops >= 0.0);
+/// let machine = rzn_cluster::Machine { kernel_gflops: gflops, ..rzn_cluster::Machine::detect(Some(8 << 30)).unwrap() };
+/// assert!(machine.cores >= 1);
+/// ```
 pub fn calibrate() -> f32 {
     const ROWS: usize = 1024;
     const D: usize = 768;
