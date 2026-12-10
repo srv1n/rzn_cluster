@@ -1,0 +1,30 @@
+numpy 2.4.3
+sklearn 1.9.0
+umap-learn 0.6.0
+digits.fuzzy_edges 36614
+cosine.fuzzy_edges 95286
+digits.umap_seed0_trust 0.987228
+digits.spectral.trust 0.987228 0.987323 0.987183 0.985671 0.986447
+digits.spectral.trust_median 0.987183
+digits.spectral.knn_acc 0.987201 0.987201 0.985531 0.987757 0.987757
+digits.spectral.knn_acc_median 0.987201
+digits.pca.trust 0.986804 0.987678 0.987013 0.988138 0.987263
+digits.pca.trust_median 0.987263
+digits.pca.knn_acc 0.988870 0.987757 0.986088 0.987201 0.987757
+digits.pca.knn_acc_median 0.987757
+cosine.spectral.trust 0.965733 0.965474 0.965656 0.965512 0.965715
+cosine.spectral.trust_median 0.965656
+cosine.spectral.knn_acc 1.000000 1.000000 1.000000 1.000000 1.000000
+cosine.spectral.knn_acc_median 1.000000
+cosine.pca.trust 0.965317 0.965608 0.965624 0.965587 0.965441
+cosine.pca.trust_median 0.965587
+cosine.pca.knn_acc 1.000000 1.000000 1.000000 1.000000 1.000000
+cosine.pca.knn_acc_median 1.000000
+cancer.spectral.trust 0.920013 0.922877 0.920410 0.919898 0.917631
+cancer.spectral.trust_median 0.920013
+cancer.spectral.knn_acc 0.957821 0.954306 0.959578 0.959578 0.956063
+cancer.spectral.knn_acc_median 0.957821
+cancer.pca.trust 0.924022 0.922904 0.922123 0.921095 0.919582
+cancer.pca.trust_median 0.922123
+cancer.pca.knn_acc 0.959578 0.957821 0.957821 0.952548 0.963093
+cancer.pca.knn_acc_median 0.957821
