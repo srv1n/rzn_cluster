@@ -251,7 +251,7 @@ pub struct PlanLimits {
     /// Rule 8: core-seconds of the kNN step's NN-Descent per row, value and squared pool entry
     /// ([`PlanLimits::pool`]): S19 on the x86 box (8 cores), kNN step less its cell search, at the default
     /// pool 64: 1.9e-10 at 1M by 1,536 and 2.1e-10 at 200k by 768; 2.1e-10. Time grows a little slower
-    /// than the pool squared: at pool 48 it was 2.4e-10 and 2.8e-10 (estimated 12% short), at 80 1.7e-10
+    /// than the pool squared: at pool 48 it was 2.4e-10 and 2.8e-10 (estimated 11% and 24% short), at 80 1.7e-10
     /// (estimated long). (S14's single refinement pass was 2.5e-7 per row and value.)
     pub refine_value_core_seconds: f64,
     /// Rule 8: core-seconds per row and value of one layout's fuzzy graph and start (S14: 5.2e-8 at
