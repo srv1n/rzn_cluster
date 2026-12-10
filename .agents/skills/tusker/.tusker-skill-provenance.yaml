@@ -1,0 +1,10 @@
+schema: tusker.skill-materialization/v1
+source_kind: embedded
+source_identity: embedded://tusker/skills/tusker
+compatibility_schema: tusker.skill-compatibility/v1
+compatibility_fingerprint: sha256:3cf487217bfc877efe9ce4abfa49be207ffa4757688d308c96cd4b8ff7feb0b9
+canonical_payload_fingerprint: sha256:4f39c7d54048538c010e26284cbb55d90ccf5a5b46909ec164ea03026447c3e5
+authoring_contract_schema: tusker.authoring-contract/v1
+authoring_contract_version: 3.0.0
+authoring_contract_fingerprint: sha256:f77a49cffbf47159e5b1179a615a2e8929c5a0812479da2653e461b47411b20a
+payload_fingerprint: sha256:4f39c7d54048538c010e26284cbb55d90ccf5a5b46909ec164ea03026447c3e5

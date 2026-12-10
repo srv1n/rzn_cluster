@@ -1,0 +1,17 @@
+schema: tusker.skill-compatibility/v1
+version: 1
+workflow_min: 1
+workflow_max: 1
+tracker_schema_versions: [7]
+wave_authorization_schemas: [tusker.wave-authorization/v1]
+authoring_contract:
+  schema: tusker.authoring-contract/v1
+  version: 3.0.0
+  fingerprint: sha256:f77a49cffbf47159e5b1179a615a2e8929c5a0812479da2653e461b47411b20a
+canonical_source: canonical://skills/tusker
+materialization_schema: tusker.skill-materialization/v1
+primary_guides:
+  - references/TRACK.md
+  - references/KNOWLEDGE.md
+  - references/RUN.md
+  - references/OPERATE.md

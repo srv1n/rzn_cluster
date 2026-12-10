@@ -1,0 +1,3 @@
+name: tusker
+description: Manage Tusker tasks, proof, gates, and repository knowledge. Use when tracking work with Tusker, inspecting a Tusker ID, or finding canonical repo documentation.
+entrypoint: SKILL.md
