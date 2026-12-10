@@ -32,8 +32,10 @@ meant to be compared with it unbiased. Read the code in `src/`, `Cargo.toml` and
   - An ergonomic API.
 - **Dependencies:**
   - Upgrade everything kept.
-  - Where a dependency is poorly written, heavy, or brings BLAS or LAPACK and build scripts, prefer writing the
-    algorithm in the crate.
+  - Where a dependency is poorly written or heavy, prefer writing the algorithm in the crate.
+  - Numerical libraries (BLAS, Apple Accelerate, pure-Rust matrix multiply crates) are allowed where they earn
+    their cost. Say where they help and where they do not, with measurements or published numbers.
+  - The data is noisy (Reddit threads, podcast transcripts), not curated papers.
   - Say for each one whether it is kept or replaced, and why.
 - **Compatibility:** there are no users of the current API, so it may break freely.
 
