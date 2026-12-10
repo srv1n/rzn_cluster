@@ -1,5 +1,7 @@
-//! The kNN graph (spec 2.4): exact for small inputs; for large ones, partition with k-means and search each
-//! cell exactly against itself and its nearest cells. Optional collapse of near duplicates with repair.
+//! The kNN graph (spec 2.4): exact for small inputs; for large ones, partition with k-means, search each
+//! row exactly against its own cell and its own nearest cells, then refine once through neighbours of
+//! neighbours (open question 9.1; numbers in `docs/PERFORMANCE.md`, S3). Optional collapse of near
+//! duplicates with repair.
 //!
 //! Graph nodes are the kept rows of the input (see [`Vectors::kept`]), minus any rows collapsed as near
 //! duplicates. Neighbour ids are node indices; [`KnnGraph::row`] maps a node back to its input row.
@@ -32,7 +34,8 @@ pub enum KnnMethod {
     Auto,
     /// All rows against all rows.
     Exact,
-    /// Cells from k-means; each cell searched against itself and its `probes` nearest cells.
+    /// Cells from k-means; each row searched against its own cell and its `probes` nearest other cells
+    /// (by centroid distance, chosen per row), then `refine` passes of neighbour-of-neighbour refinement.
     Partitioned,
 }
 
@@ -49,10 +52,13 @@ pub struct KnnParams {
     pub cells: Option<usize>,
     /// Cells per square root of the kept rows when `cells` is `None`.
     pub cell_factor: f32,
-    /// Nearest other cells searched for each cell.
+    /// Nearest other cells searched for each row, besides its own.
     pub probes: usize,
     /// Rows within this distance of an earlier kept row are collapsed onto it (0 turns this off).
     pub dup_eps: f32,
+    /// Passes of neighbour-of-neighbour refinement after a partitioned search (spec 2.4, open question
+    /// 9.1): each node is compared with its neighbours' neighbours and its reverse neighbours.
+    pub refine: usize,
 }
 
 impl Default for KnnParams {
@@ -65,6 +71,7 @@ impl Default for KnnParams {
             cell_factor: 1.0,
             probes: 8,
             dup_eps: 0.0,
+            refine: 1,
         }
     }
 }
@@ -239,8 +246,11 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
     let (mut ids, mut dist, cells) = if partitioned {
         let n_cells = p.cells.unwrap_or(((n as f64).sqrt() * p.cell_factor as f64).round() as usize).clamp(1, n);
         let cells = Cells::build(v, n_cells, c)?;
-        let probes = cells.probe_lists(v, p.probes, c)?;
-        let (ids, dist) = cells.search(v, &sq, &probes, None, p.k, c)?;
+        let probes = p.probes;
+        let (mut ids, mut dist) = cells.search(v, &sq, probes, None, p.k, c)?;
+        for pass in 0..p.refine {
+            (ids, dist) = refine_pass(v, &ids, &dist, p.k, pass, c)?;
+        }
         (ids, dist, Some((cells, probes)))
     } else {
         let (ids, dist) = exact(v, &sq, &all, None, p.k, c)?;
@@ -378,6 +388,108 @@ fn refine(v: &Vectors, q: &[f32], ids: &mut [u32], dist: &mut [f32], k: usize) {
             rd[t] = e;
         }
     }
+}
+
+/// Squared distance of two kept nodes as the search measures it: squared Euclidean, or 1 - cosine
+/// computed as half the squared distance of the unit rows (the same formula as [`refine`]).
+fn node_dist(v: &Vectors, a: usize, b: usize) -> f32 {
+    let (ra, sa) = v.node_row(a);
+    let (rb, sb) = v.node_row(b);
+    let half = if v.metric() == Metric::Cosine { 0.5 } else { 1.0 };
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (ra.chunks_exact(8), rb.chunks_exact(8));
+    let (ta, tb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for t in 0..8 {
+            let e = x[t] * sa - y[t] * sb;
+            acc[t] += e * e;
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in ta.iter().zip(tb) {
+        let e = x * sa - y * sb;
+        sum += e * e;
+    }
+    sum * half
+}
+
+/// One pass of neighbour-of-neighbour refinement (the local join of NN-Descent, Dong, Charikar and Li
+/// 2011, run once over a snapshot): each node's list is merged with its neighbours' neighbours and its
+/// reverse neighbours (at most k, lowest ids first). Every node reads the previous lists and writes only
+/// its own, so the result does not depend on thread count.
+fn refine_pass(
+    v: &Vectors,
+    ids: &[u32],
+    dist: &[f32],
+    k: usize,
+    pass: usize,
+    c: &Control,
+) -> Result<(Vec<u32>, Vec<f32>)> {
+    let n = v.n_nodes();
+    let _span = tracing::debug_span!("refine", pass).entered();
+    // Reverse lists, capped at k per node, in ascending source id (counting sort).
+    let mut rcount = try_vec(n + 1, 0usize)?;
+    for &j in ids {
+        if j != NONE {
+            rcount[j as usize + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        rcount[i + 1] = rcount[i + 1].min(k) + rcount[i];
+    }
+    let roff = rcount;
+    let mut rev = try_vec(roff[n], NONE)?;
+    let mut fill = try_vec(n, 0usize)?;
+    for i in 0..n {
+        for &j in &ids[i * k..(i + 1) * k] {
+            if j == NONE {
+                break;
+            }
+            let j = j as usize;
+            if fill[j] < roff[j + 1] - roff[j] {
+                rev[roff[j] + fill[j]] = i as u32;
+                fill[j] += 1;
+            }
+        }
+    }
+    let tracker = c.tracker(Stage::Refine, n as u64);
+    c.check()?;
+    let mut out_ids = try_vec(n * k, NONE)?;
+    let mut out_d = try_vec(n * k, f32::INFINITY)?;
+    out_ids
+        .par_chunks_mut(BLOCK * k)
+        .zip(out_d.par_chunks_mut(BLOCK * k))
+        .enumerate()
+        .try_for_each(|(b, (oi, od))| -> Result<()> {
+            let mut cand: Vec<u32> = Vec::new();
+            for (r, (li, ld)) in oi.chunks_exact_mut(k).zip(od.chunks_exact_mut(k)).enumerate() {
+                let i = b * BLOCK + r;
+                let own = &ids[i * k..(i + 1) * k];
+                li.copy_from_slice(own);
+                ld.copy_from_slice(&dist[i * k..(i + 1) * k]);
+                cand.clear();
+                let direct = own.iter().chain(&rev[roff[i]..roff[i + 1]]).copied().filter(|&j| j != NONE);
+                for j in direct {
+                    cand.push(j);
+                    cand.extend(ids[j as usize * k..(j as usize + 1) * k].iter().copied().filter(|&x| x != NONE));
+                    cand.extend(rev[roff[j as usize]..roff[j as usize + 1]].iter().copied());
+                }
+                cand.sort_unstable();
+                cand.dedup();
+                for &j in &cand {
+                    if j as usize == i || own.contains(&j) {
+                        continue;
+                    }
+                    let e = node_dist(v, i, j as usize);
+                    if e <= ld[k - 1] {
+                        push_top(li, ld, j, e);
+                    }
+                }
+            }
+            tracker.step((oi.len() / k) as u64)
+        })?;
+    tracker.finish();
+    Ok((out_ids, out_d))
 }
 
 /// Exact search of `queries` against all nodes, in parallel over 1,024-row blocks of queries.
@@ -542,52 +654,86 @@ impl Cells {
         Ok(Cells { cell_of, offsets, members, centroids: kept_centroids })
     }
 
-    /// For each cell, its `probes` nearest other cells by centroid distance (ties to the lower id).
-    fn probe_lists(&self, v: &Vectors, probes: usize, c: &Control) -> Result<Vec<Vec<u32>>> {
+    /// Searches `queries` (all in `home`) against their home cell and each query's own `probes` nearest
+    /// other cells by centroid distance.
+    #[allow(clippy::too_many_arguments)]
+    fn search_row_probes(
+        &self,
+        v: &Vectors,
+        sq: &[f32],
+        home: usize,
+        queries: &[u32],
+        probes: usize,
+        keep: Option<&[bool]>,
+        k: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
         let d = v.dim();
         let m = self.len();
         let probes = probes.min(m - 1);
+        let (mut ids, mut dist) = search(v, sq, queries, &[self.members(home)], keep, k)?;
         if probes == 0 {
-            return Ok(vec![Vec::new(); m]);
+            return Ok((ids, dist));
         }
         let c_sq: Vec<f32> = self.centroids.chunks_exact(d).map(|r| r.iter().map(|x| x * x).sum()).collect();
-        let lists: Vec<Vec<u32>> = self
-            .centroids
-            .par_chunks(BLOCK * d)
-            .enumerate()
-            .map(|(b, qrows)| -> Result<Vec<Vec<u32>>> {
-                c.check()?;
-                let q = qrows.len() / d;
-                let mut out = vec![0f32; q * m];
-                dots(qrows, &self.centroids, d, &mut out)?;
-                Ok((0..q)
-                    .map(|r| {
-                        let me = b * BLOCK + r;
-                        let mut ids = vec![NONE; probes];
-                        let mut dist = vec![f32::INFINITY; probes];
-                        for (j, &dot) in out[r * m..(r + 1) * m].iter().enumerate() {
-                            if j != me {
-                                push_top(&mut ids, &mut dist, j as u32, c_sq[me] + c_sq[j] - 2.0 * dot);
-                            }
-                        }
-                        ids
-                    })
-                    .collect())
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        Ok(lists)
+        let mut q = Vec::new();
+        v.gather(queries, &mut q);
+        // Probe cells of each query.
+        let mut by_cell: Vec<Vec<u32>> = vec![Vec::new(); m];
+        let mut out = Vec::new();
+        for (qb, qrows) in q.chunks(BLOCK * d).enumerate() {
+            let rows = qrows.len() / d;
+            out.clear();
+            out.resize(rows * m, 0.0);
+            dots(qrows, &self.centroids, d, &mut out)?;
+            let mut pi = vec![NONE; probes];
+            let mut pd = vec![f32::INFINITY; probes];
+            for r in 0..rows {
+                pi.fill(NONE);
+                pd.fill(f32::INFINITY);
+                for (j, &dot) in out[r * m..(r + 1) * m].iter().enumerate() {
+                    if j != home {
+                        push_top(&mut pi, &mut pd, j as u32, c_sq[j] - 2.0 * dot);
+                    }
+                }
+                for &p in &pi {
+                    if p != NONE {
+                        by_cell[p as usize].push((qb * BLOCK + r) as u32);
+                    }
+                }
+            }
+        }
+        let mut sub = Vec::new();
+        for (cell, local) in by_cell.iter().enumerate() {
+            if local.is_empty() {
+                continue;
+            }
+            sub.clear();
+            sub.extend(local.iter().map(|&l| queries[l as usize]));
+            let (ri, rd) = search(v, sq, &sub, &[self.members(cell)], keep, k)?;
+            for (t, &l) in local.iter().enumerate() {
+                let l = l as usize;
+                let (oi, od) = (&mut ids[l * k..(l + 1) * k], &mut dist[l * k..(l + 1) * k]);
+                for (&j, &e) in ri[t * k..(t + 1) * k].iter().zip(&rd[t * k..(t + 1) * k]) {
+                    if j == NONE {
+                        break;
+                    }
+                    if e <= od[k - 1] {
+                        push_top(oi, od, j, e);
+                    }
+                }
+            }
+        }
+        Ok((ids, dist))
     }
 
-    /// Searches every cell's members against itself and its probe cells, in parallel over cells.
+    /// Searches every cell's members against their home cell and each member's own `probes` nearest
+    /// other cells, in parallel over cells.
     /// With `only`, searches just those nodes (grouped by cell) and returns their lists in that order.
     fn search(
         &self,
         v: &Vectors,
         sq: &[f32],
-        probes: &[Vec<u32>],
+        probes: usize,
         only: Option<(&[u32], &[bool])>,
         k: usize,
         c: &Control,
@@ -617,9 +763,7 @@ impl Cells {
             let results: Vec<(Vec<u32>, Vec<f32>)> = batch
                 .par_iter()
                 .map(|(cell, queries)| {
-                    let mut lists: Vec<&[u32]> = vec![self.members(*cell)];
-                    lists.extend(probes[*cell].iter().map(|&p| self.members(p as usize)));
-                    let r = search(v, sq, queries, &lists, keep, k)?;
+                    let r = self.search_row_probes(v, sq, *cell, queries, probes, keep, k)?;
                     tracker.step(queries.len() as u64)?;
                     Ok(r)
                 })
@@ -664,7 +808,7 @@ fn collapse(
     ids: &mut [u32],
     dist: &mut [f32],
     p: &KnnParams,
-    cells: Option<&(Cells, Vec<Vec<u32>>)>,
+    cells: Option<&(Cells, usize)>,
     c: &Control,
 ) -> Result<()> {
     let n = v.n_nodes();
@@ -696,7 +840,7 @@ fn collapse(
         .collect();
     if !affected.is_empty() {
         let (ri, rd) = match cells {
-            Some((cl, probes)) => cl.search(v, sq, probes, Some((&affected, &keep)), k, c)?,
+            Some((cl, probes)) => cl.search(v, sq, *probes, Some((&affected, &keep)), k, c)?,
             None => exact(v, sq, &affected, Some(&keep), k, c)?,
         };
         for (a, &i) in affected.iter().enumerate() {

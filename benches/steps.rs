@@ -1,9 +1,10 @@
 //! Timings of single steps, plain `std::time`. Run one step at a time:
 //!
 //! `cargo bench --bench steps -- kmeans [n] [d] [k]`
-//! `cargo bench --bench steps -- knn [n] [d] [cell_factor] [probes] [noise_share]`
+//! `cargo bench --bench steps -- knn [n] [d] [cell_factor] [probes] [noise_share] [refine]`
 //! `cargo bench --bench steps -- knn-sweep [n] [d] [noise_share]` (cell factor and probes against sampled recall)
 //! `cargo bench --bench steps -- knn-exact` (exact against partitioned at 10k, 30k, 50k)
+//! `cargo bench --bench steps -- knn-file <raw f32 path> [d]` (real vectors: partitioned sweep against exact)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rayon::prelude::*;
@@ -115,6 +116,29 @@ fn knn_run(v: &Vectors, p: &KnnParams) -> (rzn_cluster::KnnGraph, f64) {
     (g, t.elapsed().as_secs_f64())
 }
 
+/// (cell factor, probes, refinement passes) tried by the sweeps.
+/// `RZN_GRID="factor:probes:refine,..."` replaces the default grid.
+fn sweep_grid() -> Vec<(f32, usize, usize)> {
+    if let Ok(spec) = std::env::var("RZN_GRID") {
+        return spec
+            .split(',')
+            .map(|t| {
+                let f: Vec<&str> = t.split(':').collect();
+                (f[0].parse().unwrap(), f[1].parse().unwrap(), f[2].parse().unwrap())
+            })
+            .collect();
+    }
+    let mut g = Vec::new();
+    for refine in [0usize, 1, 2] {
+        for factor in [0.5f32, 1.0, 2.0] {
+            for probes in [2usize, 4, 8, 16] {
+                g.push((factor, probes, refine));
+            }
+        }
+    }
+    g
+}
+
 fn arg(args: &[String], i: usize, default: usize) -> usize {
     args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default)
 }
@@ -165,10 +189,11 @@ fn main() {
             let data = topics(n, d, (n as f64).sqrt() as usize * 2, noise);
             let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
             println!("data {n} x {d}: generated and guarded in {:.2} s", t.elapsed().as_secs_f64());
-            let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, ..Default::default() };
+            let refine = arg(&args, 6, 1);
+            let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
             let (g, s) = knn_run(&v, &p);
             let cells = g.cells().map_or(0, |c| c.iter().max().map_or(0, |m| m + 1));
-            println!("partitioned kNN, k 15, {cells} cells (factor {factor}), {probes} probes: {s:.2} s");
+            println!("partitioned kNN, k 15, {cells} cells (factor {factor}), {probes} probes, {refine} refinement passes: {s:.2} s");
             let t = Instant::now();
             let (r, rt, rn) = sampled_recall(&v, &data, d, &g, 2000);
             println!(
@@ -182,13 +207,12 @@ fn main() {
             let data = topics(n, d, (n as f64).sqrt() as usize * 2, noise);
             let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
             println!("data {n} x {d}, noise share {noise}");
-            for factor in [1.0f32, 2.0, 4.0] {
-                for probes in [2usize, 4, 8, 12, 16] {
-                    let p =
-                        KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, ..Default::default() };
+            for (factor, probes, refine) in sweep_grid() {
+                {
+                    let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
                     let (g, s) = knn_run(&v, &p);
                     let (r, rt, rn) = sampled_recall(&v, &data, d, &g, 1000);
-                    println!("factor {factor} probes {probes:>2}: {s:>6.2} s, recall {r:.4} (topic {rt:.4}, noise {rn:.4})");
+                    println!("factor {factor} probes {probes:>2} refine {refine}: {s:>6.2} s, recall {r:.4} (topic {rt:.4}, noise {rn:.4})");
                 }
             }
         }
@@ -201,6 +225,33 @@ fn main() {
                 let (g, sp) = knn_run(&v, &KnnParams { method: KnnMethod::Partitioned, ..Default::default() });
                 let (r, _, _) = sampled_recall(&v, &data, d, &g, 1000);
                 println!("n {n} x {d}: exact {se:.2} s, partitioned (defaults) {sp:.2} s, recall {r:.4}");
+            }
+        }
+        "knn-file" => {
+            // Real vectors: a raw little-endian f32 file with no header. Exact graph once, then the sweep
+            // against it (full recall over every node, not sampled).
+            let path = args.get(1).expect("usage: knn-file <path> [d]");
+            let d = arg(&args, 2, 768);
+            let bytes = std::fs::read(path).unwrap();
+            let data: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            drop(bytes);
+            let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
+            let r = v.report();
+            println!("{path}: {} rows, {} nodes kept (excluded {}, duplicates collapsed {})", r.rows, v.kept().len(), r.excluded.len(), r.duplicate_of.len());
+            let (exact, se) = knn_run(&v, &KnnParams { method: KnnMethod::Exact, ..Default::default() });
+            println!("exact: {se:.2} s, zero-distance pairs {}", exact.zero_distance_pairs());
+            for (factor, probes, refine) in sweep_grid() {
+                {
+                    let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
+                    let (g, s) = knn_run(&v, &p);
+                    let hits: usize = (0..g.len())
+                        .into_par_iter()
+                        .map(|i| g.neighbors(i).iter().filter(|j| exact.neighbors(i).contains(j)).count())
+                        .sum();
+                    let total: usize = (0..exact.len()).map(|i| exact.neighbors(i).len()).sum();
+                    let cells = g.cells().map_or(0, |c| c.iter().max().map_or(0, |m| m + 1));
+                    println!("factor {factor} ({cells} cells) probes {probes:>2} refine {refine}: {s:>6.2} s, recall {:.4}", hits as f64 / total as f64);
+                }
             }
         }
         _ => eprintln!(

@@ -152,3 +152,66 @@ the graph path (S7), so this is not that bar; S14 measures it on a quiet machine
 match `hdbscan` at 30,000, the levers are a k-d tree or grid for core distances in 2 to 5 dimensions, or a
 lower threshold for the graph path. Per-iteration synchronisation makes the parallel Prim scan sensitive to
 an overloaded machine (8 threads gave 35 s wall against 68 s on 1).
+
+## S3: kNN graph (M1 Pro, 10 Dec 2026)
+
+### Defaults chosen, and the recall they give
+
+Partitioned defaults: `cell_factor` 1.0 (cells = √n), `probes` 8, `refine` 1, `exact_below` 30,000.
+
+The bar of spec 6.2 (recall at k = 15 at least 0.90 against the crate's exact graph) passes on every fixture
+(`cargo test --release --test knn -- --nocapture partitioned`): blobs_sep 0.9999, blobs_hard 1.0000,
+digits 0.9994, cosine 0.9996, mixture 20k x 64 Euclidean 0.9996, mixture 20k x 256 cosine 0.9928.
+
+Fixtures are easy. The defaults were chosen on real vectors: the parenting questions (162,651 x 768,
+EmbeddingGemma 2, cosine; 160,837 nodes after collapsing 1,814 exact duplicates), full recall over every node
+against the exact graph. Command: `cargo bench --bench steps -- knn-file <questions.f32> 768` (grid set with
+`RZN_GRID`). Times are wall seconds at load average 70 to 180 on 8 cores (other projects' builds), so read them
+only as relative; recall does not depend on load. Exact search took 160 to 418 s across the runs.
+
+**Cell-level probe lists** (spec 2.4 as first written: every row of a cell searches the same nearest cells):
+
+| Cells | 2 probes | 4 | 8 | 16 | 16 probes + 1 refine pass |
+|---|---|---|---|---|---|
+| 0.5 √n (201) | 0.700 | 0.752 | 0.815 | 0.877 | 0.931 |
+| √n (401) | 0.674 | 0.728 | 0.792 | 0.854 | 0.909 |
+| 2 √n (802) | 0.659 | 0.713 | 0.774 | 0.838 | 0.894 |
+
+No setting up to 16 probes passed 0.90 on real data, which triggered the fallback of spec 2.4 / question 9.1.
+
+**Per-row probe lists** (each row searches its own cell plus its own `probes` nearest other cells by centroid
+distance) **and the refinement pass** (one local join of NN-Descent: each row compared with its neighbours'
+neighbours and reverse neighbours, run on a snapshot so the result does not depend on thread count):
+
+| Cells | Probes | Refine | Recall | Seconds (loaded) |
+|---|---|---|---|---|
+| √n | 2 | 0 | 0.801 | 12 |
+| √n | 4 | 0 | 0.873 | 20 |
+| √n | 8 | 0 | 0.929 | 30 |
+| √n | 12 | 0 | 0.953 | 37 |
+| √n | 16 | 0 | 0.966 | 48 |
+| √n | 4 | 1 | 0.956 | 28 |
+| **√n** | **8** | **1** | **0.979** | **39** |
+| 0.5 √n | 8 | 0 | 0.944 | 42 |
+| 0.5 √n | 16 | 0 | 0.976 | 60 |
+| 2 √n | 8 | 0 | 0.916 | 30 |
+| 2 √n | 16 | 0 | 0.957 | 46 |
+| 2 √n | 8 | 1 | 0.971 | 54 |
+
+Per-row lists answer question 9.1: they lift recall by 0.11 to 0.14 at the same probe count, at the same
+kernel work. The default keeps a margin over 0.90 because recall at a fixed probe count falls as n grows
+(the probed share of cells shrinks as 1/√n). Eval E2 re-tunes on the owner's 100k and 1M sets.
+
+### 1,000,000 x 768 (synthetic topics, cosine)
+
+Command: `cargo bench --bench steps -- knn 1000000 768 1.0 8 0.0 1`. Data: about 2,000 Gaussian topics of
+unequal size and spread.
+
+| Machine | Load average | Cells | Time | Recall at 15, 2,000 sampled rows against brute force |
+|---|---|---|---|---|
+| M1 Pro | 105 to 170 (about 15 to 20 times oversubscribed) | 1,000 | 578 s | 0.9994 |
+| x86 server | pending: no access yet | | | |
+
+The machine was nowhere near quiet, so 578 s is an upper bound. The target class of spec 5.1 is "under a
+few minutes"; it has to be re-timed on a quiet machine before it can be judged (S14). Under 6 GB: the
+input is 3.1 GB, the graph 0.12 GB.

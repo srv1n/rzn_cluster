@@ -68,6 +68,8 @@ pub enum Stage {
     Condense,
     /// Placing new rows.
     Place,
+    /// Refinement of an approximate kNN graph through neighbours of neighbours.
+    Refine,
 }
 
 impl Stage {
@@ -85,6 +87,7 @@ impl Stage {
             Stage::SpanningTree => 9,
             Stage::Condense => 10,
             Stage::Place => 11,
+            Stage::Refine => 12,
         }
     }
 }
