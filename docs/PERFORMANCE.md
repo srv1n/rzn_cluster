@@ -526,7 +526,7 @@ rounded up.
 | Constant | Value | From |
 |---|---|---|
 | `kernel_efficiency` | 0.7 | kNN Partition + Neighbors op count / (time x calibrated rate): 0.68 at 100k, 0.74 at 1M |
-| `refine_value_core_seconds` | 2.5e-7 | 1M refine 23.8 s / (1M x 768) x 8 (memory-bound; 8e-8 at 100k, in cache) |
+| `refine_value_core_seconds` | 2.5e-7 | 1M refine 23.8 s / (1M x 768) x 8 (memory-bound; 8e-8 at 100k, in cache). **S19 replaced it**: 2.1e-10 per row, value and squared pool entry of NN-Descent (section S19 below) |
 | `layout_value_core_seconds` | 5e-8 | fuzzy graph and start at 1M (4.8 to 5.1 s per layout) |
 | `epoch_core_seconds` | 3.5e-6 | layout epochs at 1M: 49 s (2-D) and 124 s (5-D) over 200 epochs |
 | `pair_core_seconds` | 4e-8 | exact HDBSCAN at 2,000 and 5,000 x 5 (0.02 and 0.12 s) |
@@ -763,3 +763,103 @@ show neither part holds.
 **What would reopen it:** the layout fix (spec 5.2's interim rule) makes the memory-bound stages several times
 faster, so the kernel becomes most of the 1M time. Or a k-means-heavy workload, such as large `fit_cap` training
 of cells, becomes the owner's main use. The seam is still `linalg::dots`.
+
+## S19: kNN by NN-Descent (x86 server, 10 Dec 2026)
+
+The partitioned kNN step now runs a 2-probe cell search for lists of `pool` neighbours (default 64), then
+NN-Descent's local joins on the block kernel until a round changes under 0.1% of the entries
+(`docs/ALGORITHMS.md`, part 4). Real-data numbers against pynndescent are in `docs/BENCHMARKS.md`, section S19.
+Here: S14's synthetic row rerun at the new defaults, memory, and the planner's constants. Hetzner cx43 (the S18
+box), every job alone, rustc 1.100.0, release.
+
+### 1,000,000 x 768 (S14's synthetic topics, cosine)
+
+`cargo bench --bench pipeline -- knn 1000000 768 2:10,2:0` (probes : refine rounds, pool 64); recall at 15 on
+2,000 sampled rows against brute force.
+
+| Run | Time | Working heap GB | Recall at 15 | Load |
+|---|---|---|---|---|
+| S14, defaults then (8 probes, 1 refinement pass) | 59.64 s | | 0.9994 | 6.6 |
+| S19 defaults (2 probes, descent, pool 64) | 70.21 s | 1.058 | 0.9991 | 7.5 |
+| S19, cell search only (2 probes, `refine` 0) | 22.30 s | 0.335 | 0.9918 | 8.1 |
+
+On these well-separated synthetic topics the new defaults are **18% slower than S14's at about the same recall**
+(70.2 s at 0.9991 against 59.6 s at 0.9994): the 2-probe search alone already reaches 0.992, so the descent's
+rounds buy little here. They are tuned for real embeddings, where S14's 8 probes and one pass gave 0.927 on
+DBpedia (`docs/BENCHMARKS.md`).
+
+**The stopping share (NN-Descent's δ) does not fix this without a cost on real data.** The descent stops when a
+round changes fewer than δ of all list entries; the default is pynndescent's 0.001. Here the three rounds change
+0.79%, 0.18% and 0.02% of the entries (joins 18.5, 16.4 and 2.9 s). Measured with δ raised:
+
+| δ | Synthetic 1M x 768 | DBpedia 1M x 1,536 |
+|---|---|---|
+| 0.001 (default) | 70.1 s, 0.9991 (3 rounds) | 184.6 to 192.8 s, 0.9843 |
+| 0.003 | | 179.6 s, 0.9824 (6 rounds) |
+| 0.01 | 47.2 s, 0.9971 (1 round) | 170.2 s, 0.9798 (5 rounds) |
+
+On DBpedia the late rounds are cheap (4.5 to 7.7 s) and carry recall, so δ stays at 0.001.
+
+### Memory (spec 5.3)
+
+The step's working heap at 1M by 1,536 (DBpedia, counting allocator, input excluded) is 18.6 to 20.2 bytes per
+row and pool entry between pools 40 and 80: 0.809 GB at 40, 0.912 at 48, 1.079 at 56, **1.190 at 64**, 1.444 at
+72, 1.572 at 80 (the step alone, `public graph`, before `51885b1` took 12 MB more off). Spec 5.3's target at 1M
+is 1.2 GB (700 bytes per row + 0.5 GB), so 64 is the largest pool that meets it, and the default; the whole
+`topic_map` run's working peak at 64 is 1.194 GB (below). Before the memory work in S19 the same step took
+1.284 GB at pool 48 and 1.605 GB at 64: it kept a copy of the forward entries, joined each round's candidate
+lists into one array (holding them twice while copying) and grew its buffers by doubling.
+
+Planner rule 2 now counts, per fitted row of a partitioned fit, the larger of `bytes_per_row` (600, S14) and
+`pool_bytes` (21) times the pool: 1,344 bytes per row at the default against 1,190 measured. 21 is the smallest
+whole figure above every measured pool, since the curve is not smooth (64 to 72 adds 254 MB, 72 to 80 128 MB).
+`topic_map` passes its `KnnParams::pool` to the planner, so a caller who raises the pool is planned with its
+memory, and rule 2's note names the pool.
+
+### Planner time constant (rule 8)
+
+`refine_value_core_seconds` is now core-seconds of the descent per row, value and squared pool entry: the kNN
+step less its cell search (`refine` 0), times 8 cores, over rows x dimension x pool squared.
+
+| Set, pool | Descent s | Constant |
+|---|---|---|
+| DBpedia 1M x 1,536, 48 | 141.9 - 38.1 = 103.8 | 2.35e-10 |
+| DBpedia 1M x 1,536, 64 | 188 - 38.1 = 150 | 1.91e-10 |
+| DBpedia 1M x 1,536, 80 | 246.1 - 38.1 = 208 | 1.69e-10 |
+| arXiv 200k x 768, 48 | 15.0 - 2.8 = 12.2 | 2.76e-10 |
+| arXiv 200k x 768, 64 | 19.7 - 2.8 = 16.9 | 2.14e-10 |
+
+The default 2.1e-10 fits pool 64; smaller pools are estimated short (pool 48: 11% at 1M, 24% at 200k), larger
+ones long. The plan for
+DBpedia and the `topic_map` run it estimates:
+
+```
+rule 1: 1000000 fitted rows, above 30000: partitioned kNN with 2 probes
+rule 2: peak 1.7 GB within 14.4 GB available (16.4 GB RAM less 2.0 GB reserve); 1344 bytes per fitted row (the kNN step's: 21 per entry of its pool of 64, measured in S19)
+rule 3: full dimension 1536: no reduction (it fits)
+rule 7: 1000000 fitted rows, above 5000: graph HDBSCAN
+rule 8: estimated 416.2 s at 639 GFLOP/s (time constants measured in S14 on an M1 Pro)
+```
+
+`public map dbpedia.f32` at `51885b1`: **374.8 s** (368.2 s in a run at `8b4241f`; S18: 349.7 and 376.2 s), so the
+estimate is 11% long. kNN step 183.4 s (Partition 10.5, Neighbors 29.6, Refine 143.3), 2-D map 47.9 s, 5-D
+layout 118.8 s, HDBSCAN 9.9 s. **Working peak 1.194 GB, 1,194 bytes per row, scratch included: inside the 1.2 GB
+target** (the run at `8b4241f` was 1.206 GB; `51885b1` frees each row's probe-cell list before the descent).
+997 clusters and 45.6% noise, against S18's 1,015 to 1,018 and 44.2%, from the different kNN graph.
+
+### HDBSCAN graph path
+
+HDBSCAN's graph path builds its own kNN graph of the 5-D layout (k 20 at `min_samples` 10). With the new
+`KnnParams` defaults it would run the descent at pool 64, so `src/hdbscan/graph.rs` now pins its own settings:
+2 probes and the descent on lists of k. S18's saved DBpedia 5-D layout, `min_cluster_size` 100, `min_samples` 10
+(`cargo bench --bench pipeline -- hdbscan /work/runs/dbp_full_s1/layout5.f32 graph 100 10`), two runs each:
+
+| kNN of the points | Seconds | Heap GB | Clusters | Noise |
+|---|---|---|---|---|
+| S18: 8 probes, 1 refinement pass (`public graph --layout5`) | 18.73, 18.38 | 0.429 | 1,015 | 418,527 |
+| S19 kNN defaults (2 probes, pool 64) | 29.85, 29.26 | 1.109 | 1,014 | 418,387 |
+| **S19 as committed: 2 probes, descent on lists of 20** | **9.80, 9.59** | 0.420 | 1,014 | 418,410 |
+| 2 probes, no descent | 6.88, 6.64 | 0.420 | 1,014 | 418,429 |
+
+Without the descent `graph_path_bar` (the graph path against exact HDBSCAN on the fixtures) fails, so the
+committed setting is the cheapest that passes. The graph path is now about half S18's time.

@@ -120,26 +120,60 @@ n_init: 1, init: None }`.
 
 ### Paper
 
-Exact search by blocked dot products. Above `exact_below`, a partitioned join: k-means cells (part 3), each row
-searched exactly against its own cell and its nearest cells, then one pass of neighbours-of-neighbours refinement
-(NN-Descent, Dong, Charikar and Li 2011, used once). Published precedent: cuML's UMAP uses brute-force kNN up to 50,000
-rows and partitions larger data "at the cost of accuracy".
+Exact search by blocked dot products. Above `exact_below`, a partitioned join gives every row a first list: k-means
+cells (part 3), each row searched exactly against its own cell and its 2 nearest other cells. NN-Descent (Dong,
+Charikar and Li 2011) then improves the lists to convergence: each round, every node's neighbours and reverse
+neighbours are joined with each other, on the idea that a neighbour of a neighbour is likely a neighbour.
+Published precedent: cuML's UMAP uses brute-force kNN up to 50,000 rows and partitions larger data "at the cost of
+accuracy"; `umap-learn` builds the whole graph with NN-Descent (pynndescent) from random-projection trees.
 
 ### Where it differs from the reference implementation, and why
 
-`umap-learn` uses NN-Descent for the whole graph. Its inner loop is scattered single dot products (the hand-loop speed
-class of part 2) and its parallel updates are non-deterministic (cuML's documentation says so). The partitioned join
-reuses the kernel and k-means the crate needs anyway. Cells over 4 times the mean size are split with 2-means so one
-dense blob of near-duplicates cannot make the join quadratic. One Rayon task owns one cell, no locking, ties break on
-id: same bytes at any thread count. The cell assignment is kept in the graph value (and its centroids, for `place`).
-The refinement pass (open question 9.1) lifts recall by 0.11 to 0.14 at the same probe count; numbers in
-`docs/PERFORMANCE.md`, S3. `KnnGraph::from_parts` takes a caller's own neighbours and skips this step.
+pynndescent's local join is scattered single dot products (the hand-loop speed class of part 2), its parallel
+updates are non-deterministic (cuML's documentation says so), and for vectors of 512 dimensions or more it runs its
+early descent phases on an 8-bit copy of the rows (`progressive_build`), which our memory budget (spec 5.3) does not
+allow beside the caller's input. The crate's version (`src/knn/descent.rs`, S19):
+
+- **Start.** The partitioned join, not random-projection trees: it reuses the kernel and the k-means the crate
+  needs anyway, and gives lists of `pool` entries (default 64) that are a good start (S18: 0.70 recall at 15
+  on 1,536-d DBpedia with 2 probes and no refinement). Each row's probe cells come from the same pass that
+  assigns it to its cell. Cells over 4 times the mean size are split with 2-means so one dense blob of
+  near-duplicates cannot make the join quadratic.
+- **Sampling, as pynndescent.** Each list entry `u -> j` gets a priority hashed from the pair and the round, and is
+  a candidate of both `u` and `j` (forward and reverse). Each node keeps the `pool` candidates of lowest priority
+  among its new entries (not joined yet) and, separately, among its old ones. A new forward entry that is kept
+  becomes old; one not kept stays new for a later round.
+- **Local join on the kernel.** The rows of a node's new and old candidates are gathered once into a block and one
+  small kernel call computes new against new and new against old (a new set of 16 or more is split in two halves
+  so the kernel computes each pair once). Every pair closer than the worse end's current last entry is proposed to
+  both ends. This turns the scattered per-distance reads of the S3 to S15 refinement pass (and their per-distance
+  de-quantisation of the int8 copy) into contiguous blocks.
+- **Determinism.** Nodes are joined in batches of 32,768 in cell order. Within a batch every join reads the lists as
+  they were at the batch's start; the proposals are then sorted by target and merged in parallel over disjoint
+  lists. A list keeps the best `pool` ids it has seen, each at its smallest distance, ranked by (distance, id), so
+  the result of a merge does not depend on the order proposals arrive in: same bytes at any thread count.
+- **Stopping.** At most `refine` rounds (default 10), or earlier when a round changes fewer than 0.1% of all
+  entries (pynndescent's `delta` 0.001).
+- **The result.** The nearest `k` of each `pool`-long list, distances recomputed exactly from row differences.
+  With near-duplicate collapse, a list that lost an entry is refilled from its own pool's kept nodes and searched
+  again only when too few remain.
+
+Cost: about `pool`² dot products per row over all rounds, so time grows a little slower than the square of
+`pool`, and about 19 to 20 bytes per row and pool entry of working memory (the lists, one round's candidate sets
+and the proposals); recall rises with it. The default 64 is the largest pool inside spec 5.3's memory target at
+1M rows (numbers in `docs/BENCHMARKS.md`, S19). Against pynndescent at equal recall it is slower (1.2 to 1.9
+times), largely because pynndescent's early phases read 8-bit rows, a quarter of the memory traffic; the crate's
+int8 working copy is the planner's choice for memory, and its kernel still works in `f32`. `refine: 0` returns
+the partitioned join's own lists (`k` long).
+The cell assignment is kept in the graph value (and its centroids, for `place`). `KnnGraph::from_parts` takes a
+caller's own neighbours and skips this step.
 
 ### Parameters
 
 `KnnParams { k: 15, method: Auto, exact_below: 30,000, cells: None (cell_factor 1.0 times sqrt of the kept rows),
-probes: 8, dup_eps: 0.0, refine: 1 }`. The recall bar (at k = 15, at least 0.90 against the exact graph) and the
-choice of defaults are measured in `docs/PERFORMANCE.md`, S3.
+probes: 2, dup_eps: 0.0, refine: 10, pool: 64 }`. The recall bar (at k = 15, at least 0.90 against the exact
+graph) is in `docs/PERFORMANCE.md`, S3; eval E2 set the target at about 0.99; the S19 defaults are measured in
+`docs/BENCHMARKS.md`.
 
 ## 5. Reduction (`reduce.rs`, spec 2.12 and rulings R2, R4, P1)
 
@@ -304,7 +338,10 @@ The graph path (formerly S7):
 - `HdbscanParams::path`: `Auto` (default) clusters exactly up to `exact_below` kept rows (default 30,000,
   planner rule 7) and over a kNN graph above; `Exact` and `Graph` force one. `graph_neighbors` (default 2 times
   `min_samples`, at least `min_samples - 1`) and `graph_knn` (default `Auto`: the kNN step's own exact or
-  partitioned choice) set the graph.
+  partitioned choice) set the graph. The partitioned graph here uses 2 probes and NN-Descent on lists of k, not
+  the kNN step's default pool: in a 5-D layout the cell search is already close (S19: the same clusters on
+  DBpedia's 1M layout in 9.6 s instead of 29.9 s with the pool of 64; with no descent at all a graph-path bar
+  fails).
 - Steps (`graph.rs`): `knn_graph` of the points; core distance of each node from its sorted list
   (`mst::core_of`, weighted); mutual-reachability weight `max(core a, core b, d)` on every kNN edge; Kruskal
   (sort by (weight, a, b), union-find); the tree goes to the S6 code (`tree::clusters_from_edges`) unchanged.

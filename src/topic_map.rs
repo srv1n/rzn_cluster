@@ -262,6 +262,7 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
             let mut hints = p.hints.clone();
             hints.has_neighbors |= p.neighbors.is_some();
             hints.limits.k = p.knn.k;
+            hints.limits.pool = p.knn.pool;
             plan(n, d, &machine, &p.budget, &hints)
         }
     };

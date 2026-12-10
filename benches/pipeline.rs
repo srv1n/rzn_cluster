@@ -7,9 +7,9 @@
 //! prints checksums to compare).
 //!
 //! `cargo bench --bench pipeline -- map <n> <d> [topics] [fit_cap]`   `topic_map` with a stage timeline
-//! `cargo bench --bench pipeline -- knn <n> <d> [probes:refine,...]`  `knn_graph` and sampled recall
+//! `cargo bench --bench pipeline -- knn <n> <d> [probes:refine[:pool],...]`  `knn_graph` and sampled recall
 //! `cargo bench --bench pipeline -- kmeans <n> <d> <k> <rounds>`      Lloyd rounds from the first k rows
-//! `cargo bench --bench pipeline -- hdbscan <file> [auto|exact|graph] [min_cluster_size]`
+//! `cargo bench --bench pipeline -- hdbscan <file> [auto|exact|graph] [min_cluster_size] [min_samples]`
 //! `cargo bench --bench pipeline -- reduce <n> <d> <m>`                truncation of a generated n x d set
 //! `cargo bench --bench pipeline -- check <n> <d>`                     checksums of the generated set
 //! `cargo bench --bench pipeline -- layout <n> <d> [out5]`             the 2-D map and the 5-D layout alone;
@@ -21,7 +21,8 @@
 use rayon::prelude::*;
 use rzn_cluster::{
     Control, HdbscanParams, HdbscanPath, Hints, KMeansParams, KnnGraph, KnnMethod, KnnParams, LayoutParams, Machine,
-    Metric, PlanLimits, Progress, Reduction, Stage, TopicMapParams, Vectors, hdbscan, kmeans, knn_graph, layout, reduce, topic_map,
+    Metric, PlanLimits, Progress, Reduction, Stage, TopicMapParams, Vectors, hdbscan, kmeans, knn_graph, layout,
+    reduce, topic_map,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -85,7 +86,9 @@ fn reset_peak() -> usize {
 fn load() -> String {
     let out = std::process::Command::new("/usr/bin/uptime").output().map(|o| o.stdout).unwrap_or_default();
     let s = String::from_utf8_lossy(&out);
-    s.split("load average").nth(1).map_or_else(|| s.trim().to_string(), |x| x.trim_start_matches(['s', ':', ' ']).trim().to_string())
+    s.split("load average")
+        .nth(1)
+        .map_or_else(|| s.trim().to_string(), |x| x.trim_start_matches(['s', ':', ' ']).trim().to_string())
 }
 
 // ---- the synthetic set (mirrored in benches/parity.py) ----
@@ -317,7 +320,8 @@ fn knn(n: usize, d: usize, grid: &str) {
     for item in grid.split(',') {
         let f: Vec<usize> = item.split(':').map(|x| x.parse().unwrap()).collect();
         let (probes, refine) = (f[0], f[1]);
-        let p = KnnParams { method: KnnMethod::Partitioned, probes, refine, ..Default::default() };
+        let pool = f.get(2).copied().unwrap_or(KnnParams::default().pool);
+        let p = KnnParams { method: KnnMethod::Partitioned, probes, refine, pool, ..Default::default() };
         let l = load();
         let base = reset_peak();
         let t = Instant::now();
@@ -326,7 +330,7 @@ fn knn(n: usize, d: usize, grid: &str) {
         let peak = PEAK.load(Relaxed) - base;
         let r = sampled_recall(&data, d, &g, 2000);
         println!(
-            "knn {n} x {d}: probes {probes} refine {refine}: {s:.2} s, heap +{:.3} GB, recall at 15 on 2,000 rows {r:.4} (load {l})",
+            "knn {n} x {d}: probes {probes} refine {refine} pool {pool}: {s:.2} s, heap +{:.3} GB, recall at 15 on 2,000 rows {r:.4} (load {l})",
             gb(peak)
         );
     }
@@ -350,7 +354,8 @@ fn kmeans_rounds(n: usize, d: usize, k: usize, rounds: usize) {
     }
 }
 
-fn hdbscan_file(path: &str, which: &str, mcs: usize) {
+/// `min_samples` `None` is the crate's default: `min_cluster_size` when that is given (so k is twice it).
+fn hdbscan_file(path: &str, which: &str, mcs: usize, min_samples: Option<usize>) {
     let (data, n, d) = read_raw(path);
     let v = Vectors::new(&data, d, Metric::Euclidean).unwrap();
     let path_kind = match which {
@@ -360,12 +365,12 @@ fn hdbscan_file(path: &str, which: &str, mcs: usize) {
     };
     for run in 0..2 {
         let l = load();
-        let p = HdbscanParams { min_cluster_size: Some(mcs), path: path_kind, ..Default::default() };
+        let p = HdbscanParams { min_cluster_size: Some(mcs), min_samples, path: path_kind, ..Default::default() };
         let base = reset_peak();
         let t = Instant::now();
         let cl = hdbscan(&v, &p, &Control::default()).unwrap();
         println!(
-            "hdbscan {n} x {d} ({which}, min_cluster_size {mcs}) run {run}: {:.2} s, heap +{:.3} GB, {} clusters, {} noise (load {l})",
+            "hdbscan {n} x {d} ({which}, min_cluster_size {mcs}, min_samples {min_samples:?}) run {run}: {:.2} s, heap +{:.3} GB, {} clusters, {} noise (load {l})",
             t.elapsed().as_secs_f64(),
             gb(PEAK.load(Relaxed) - base),
             cl.labels.n_clusters(),
@@ -429,9 +434,14 @@ fn main() {
     println!("threads {}", rayon::current_num_threads());
     match a.first().map(String::as_str) {
         Some("map") => map(num(1, 100_000), num(2, 768), num(3, 2000), a.get(4).and_then(|s| s.parse().ok())),
-        Some("knn") => knn(num(1, 100_000), num(2, 768), a.get(3).map_or("8:1", String::as_str)),
+        Some("knn") => knn(num(1, 100_000), num(2, 768), a.get(3).map_or("2:10", String::as_str)),
         Some("kmeans") => kmeans_rounds(num(1, 100_000), num(2, 768), num(3, 1000), num(4, 6)),
-        Some("hdbscan") => hdbscan_file(&a[1], a.get(2).map_or("auto", String::as_str), num(3, 10)),
+        Some("hdbscan") => hdbscan_file(
+            &a[1],
+            a.get(2).map_or("auto", String::as_str),
+            num(3, 10),
+            a.get(4).and_then(|x| x.parse().ok()),
+        ),
         Some("reduce") => reduce_run(num(1, 1_000_000), num(2, 768), num(3, 256)),
         Some("layout") => layouts(num(1, 1_000_000), num(2, 32), a.get(3).map(String::as_str)),
         Some("check") => check(num(1, 1000), num(2, 768)),

@@ -19,7 +19,10 @@ InstructorXL (768), with each paper's arXiv category as a human label.
   against 350 s at the same code; its refinement pass is 2.5 times slower), and it only saves memory when the caller drops the `f32` input.
 - **The kNN step is the weak part on real data.** Recall against exact is 0.927 with the defaults (the
   bar is 0.90), against 0.9994 on S14's synthetic data. pynndescent reaches the same recall 1.65 to 2.8 times
-  faster on these 1,536-d vectors, so spec 5.4's "no slower at equal recall" fails here. HDBSCAN is 0.30
+  faster on these 1,536-d vectors, so spec 5.4's "no slower at equal recall" fails here. **S19** (section below)
+  replaced the refinement with NN-Descent: the default now reaches 0.984 on DBpedia (0.99 needs a pool over
+  the memory target) and 0.996 on arXiv 200k, still about 1.9 times pynndescent's time on DBpedia and 1.2 to
+  1.4 times on arXiv at matching recall. HDBSCAN is 0.30
   times hdbscan and 1.66 times fast_hdbscan on the same layout.
 - **Against the arXiv categories the clusters score like the Python pipeline's**: on a 200k sample, ARI
   0.26 and NMI 0.61 against the fine category for the crate, 0.26 to 0.39 and 0.61 to 0.62 for
@@ -345,10 +348,101 @@ class all rows score ARI 0.008 (crate), 0.015 (fast_hdbscan), 0.007 (hdbscan) ag
   (unseeded) and 0.545 (seeded) over all rows, 0.637 and 0.660 over rows clustered by both.
 - **Speed.** End to end the crate takes 0.66 times the unseeded Python pipeline and 0.21 times the seeded
   one (the equal-quality comparison of spec 5.4, since only a seeded umap-learn run is reproducible), while
-  also building the 2-D map. Its kNN step is 2.3 times pynndescent's (10.4 s against 4.6 s; recall not measured at 200k), as on
+  also building the 2-D map. Its kNN step is 2.3 times pynndescent's (10.4 s against 4.6 s; recall not measured at 200k; S19 below measures both), as on
   DBpedia above. Its layout is 3.9 times faster than unseeded umap-learn.
 
+## S19: kNN by NN-Descent, against pynndescent at matching recall
+
+S18 found the kNN step the weak part on real data (above). S19 replaced the step's single refinement pass with
+NN-Descent run to convergence on the crate's block kernel (`docs/ALGORITHMS.md`, part 4): a 2-probe cell search
+gives each row a first list of `pool` neighbours, then rounds of local joins improve the lists until a round
+changes fewer than 0.1% of the entries. Same box, same data, same truth (2,000 rows against exact), every job
+alone; load 3 to 8 (the job itself). `public graph <data> <out> --probes 2 --refine 10 --pool P`; working heap
+is the step's heap peak above the input (counting allocator). Spec 5.3's target at 1M rows is 700 bytes per row
+plus 0.5 GB: **1.2 GB**.
+
+### DBpedia 1M x 1,536
+
+| Run | kNN s | Recall at 15 | Working heap GB | Meets 5.3 (1.2 GB) |
+|---|---|---|---|---|
+| Before: S18 defaults, 8 probes, 1 refinement pass | 147.7 | 0.9272 | | |
+| Before: S15 defaults, 16 probes, 1 refinement pass | 251.4 | 0.9563 | | |
+| S19, cell search only (`refine` 0) | 38.1 | 0.7037 | 0.441 | yes |
+| S19, pool 40 | 122.2 | 0.9642 | 0.809 | yes |
+| S19, pool 48 | 141.9 | 0.9733 | 0.912 | yes |
+| S19, pool 56 | 169.7 | 0.9795 | 1.079 | yes |
+| **S19, pool 64 (the default)** | **184.6 to 192.8** (three runs) | **0.9843** | **1.190** | **yes** (whole `topic_map`: 1.194 GB) |
+| S19, pool 72 | 218.8 | 0.9874 | 1.444 | no |
+| S19, pool 80 | 246.1 and 248.5 | **0.9912** | 1.572 | no |
+| int8 working copy, pool 48 (against exact at full precision) | 172.4 | 0.9684 | 0.912 above the 1.536 GB copy | |
+| int8 working copy, cell search only | 43.9 | 0.7048 | | |
+| int8 working copy, pool 64 (the default) | 230.4 | 0.9812 | 1.190 above the copy | |
+
+pynndescent 0.8.0 rerun on the same box the same evening (cosine, `low_memory`, seeded; `score.py pynndescent`):
+
+| `n_neighbors` | Seconds | Recall at 15 | Peak RSS GB |
+|---|---|---|---|
+| 16 | 35.6 | 0.9124 | 10.09 |
+| 24 | 53.9 | 0.9614 | 10.46 |
+| 32 | 79.8 | 0.9779 | 10.86 |
+| 40 | 106.4 | 0.9863 | 11.26 |
+| 48 | 131.6 | 0.9903 | 11.68 |
+
+S18's pynndescent times (76.8 s at 16, 88.6 s at 32, 140.2 s at 48) were slower; the input was not yet in the
+page cache. The ratios below use the faster rerun.
+
+### arXiv 200k x 768 (the S18 sample)
+
+| Run | kNN s | Recall at 15 | Working heap GB |
+|---|---|---|---|
+| Before: S18 defaults, 8 probes, 1 refinement pass | 9.9 to 11.1 | 0.9516 | |
+| S19, cell search only | 2.8 | 0.6966 | 0.140 |
+| S19, pool 32 | 9.4 | 0.9763 | 0.197 |
+| S19, pool 48 | 15.0 | 0.9911 | 0.255 |
+| **S19, pool 64 (the default)** | **19.7** | **0.9962** | 0.313 |
+| pynndescent, `n_neighbors` 16 | 4.6 | 0.9171 | (RSS 1.35) |
+| pynndescent, 24 | 6.9 | 0.9700 | (1.47) |
+| pynndescent, 32 | 8.8 | 0.9847 | (1.61) |
+| pynndescent, 40 | 11.3 | 0.9926 | (1.72) |
+| pynndescent, 48 | 14.1 | 0.9963 | (1.87) |
+
+### Results
+
+- **Recall at the default.** On arXiv 200k the default (pool 64) reaches 0.996, above eval E2's 0.99 target.
+  **On DBpedia it does not: 0.984 against 0.99.** DBpedia reaches 0.99 at pool 80 (0.991), at 1.57 GB, about
+  1,600 bytes per row, which is over spec 5.3's memory target. The default is the largest pool that keeps to
+  the memory target (kept for the default during S19); the owner rules between the recall target and the
+  memory target.
+- **Against before.** At the same time as S18's default (148 s) recall goes from 0.927 to 0.973 (pool 48); the
+  default reaches 0.984 in about 190 s, against 0.956 in 251 s for S15's 16 probes. The whole `topic_map` at
+  the default takes 374.8 s (S18: 349.7 and 376.2 s; the planner estimated 416 s) with a working peak of 1.194
+  GB, inside spec 5.3, and finds 997 clusters (S18: 1,015 to 1,018); HDBSCAN, with its own kNN, now takes 9.9 s
+  instead of about 19 s (`docs/PERFORMANCE.md`, S19).
+- **Spec 5.4's bar ("no slower at equal recall") still fails on DBpedia, by about 1.9 times**: 141.9 s at 0.973
+  against about 72.6 s for pynndescent (between its 24 and 32 neighbours); about 190 s at 0.984 against about
+  100 s; 246.1 s at 0.991 against 131.6 s at 0.990. **On arXiv 200k it fails by 1.2 to 1.4 times**: 9.4 s at
+  0.976 against about 7.7 s; 15.0 s at 0.991 against about 10.9 s; 19.7 s at 0.996 against 14.1 s. (pynndescent
+  times between its measured points are linear interpolations.)
+- **Why the gap remains.** The local joins are bound by memory traffic, not arithmetic: each joins about `pool`
+  rows gathered from all over the input, 6 KB each at 1,536 dimensions. pynndescent runs its early descent
+  phases on an 8-bit copy of the rows (`progressive_build`, from 512 dimensions up), a quarter of the traffic;
+  its peak RSS is 10 to 12 GB at 1M (it also copies the input). The crate's memory budget has no room for a
+  second copy beside the caller's input. Where the copy is the planner's own choice (the int8 working copy) the
+  kernel still works in `f32`, de-quantising each gathered block, so it is not faster.
+- **int8 refinement time.** At the default pool 64 the descent on the int8 copy takes about 187 s against about
+  150 s in `f32` (kNN step less its cell search: 230.4 - 43.9 and 188 - 38.1), **1.24 times**; at pool 48, 128 s
+  against 104 s, the same ratio. In S18 the refinement pass was 2.5 times slower on int8 (96.2 s against 39 s),
+  because it de-quantised one row per distance; the descent de-quantises each gathered block once. Recall on
+  int8 is 0.981 against 0.984 at pool 64 (0.968 against 0.973 at 48), against exact at full precision.
+- **Time against pool** grows a little slower than the pool squared (48 to 80: 1.73 times the time for 2.8 times
+  the square). **Working memory** is 18.6 to 20.2 bytes per row and pool entry between pools 40 and 80, not
+  smoothly (64 to 72 adds 254 MB, 72 to 80 adds 128 MB), so the planner counts 21 (`PlanLimits::pool_bytes`):
+  1,344 bytes per row at the default against 1,190 measured, and never below a measured pool.
+
 ## Code versions and what was not done
+
+- The S19 section's runs used the descent at `8f86b18` (branch `clu-s19`; the earlier `43c2a78` gives the same
+  lists with more memory) with the pool passed explicitly; the cell-search-only rows used the same search code.
 
 - DBpedia full, seed 2, 512, 256 and the old-default run used the crate at `b4f73f0` (before the P1
   merge); the int8 run, the arXiv runs and the later kNN points used `2a258ba` (P1 merged: int8 and R12).

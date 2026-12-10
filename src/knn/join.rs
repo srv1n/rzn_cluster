@@ -22,7 +22,9 @@ const BATCH_PAIRS: usize = 1 << 18;
 impl Cells {
     /// Searches every cell's members (or, with `only`, just those nodes, against nodes marked in its
     /// mask) against their home cell and each one's own `probes` nearest other cells by centroid.
-    /// Lists come back in node order, or in the order of `only`'s nodes.
+    /// Lists come back in node order, or in the order of `only`'s nodes. With `exact`, each list's
+    /// distances are recomputed from the row differences ([`polish`]); without, they stay the kernel's.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn search(
         &self,
         v: &Vectors,
@@ -30,6 +32,7 @@ impl Cells {
         probes: usize,
         only: Option<(&[u32], &[bool])>,
         k: usize,
+        exact: bool,
         c: &Control,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         let m = self.len();
@@ -63,10 +66,22 @@ impl Cells {
         c.check()?;
 
         // Each query's probe cells, then the positions of the queries probing each cell (ascending).
-        let per_home: Vec<Vec<u32>> = (0..m)
-            .into_par_iter()
-            .map(|h| self.probe_cells(v, h, &queries[starts[h]..starts[h + 1]], probes))
-            .collect::<Result<_>>()?;
+        let per_home: Vec<Vec<u32>> = match (&self.near, only) {
+            // Found with the assignment: the lists of each home cell's members, in member order.
+            (Some((t, near)), None) if *t == probes => (0..m)
+                .into_par_iter()
+                .map(|h| {
+                    queries[starts[h]..starts[h + 1]]
+                        .iter()
+                        .flat_map(|&q| near[q as usize * t..(q as usize + 1) * t].iter().copied())
+                        .collect()
+                })
+                .collect(),
+            _ => (0..m)
+                .into_par_iter()
+                .map(|h| self.probe_cells(v, h, &queries[starts[h]..starts[h + 1]], probes))
+                .collect::<Result<_>>()?,
+        };
         let mut pstart = vec![0usize; m + 1];
         for list in &per_home {
             for &p in list.iter().filter(|&&p| p != NONE) {
@@ -114,36 +129,46 @@ impl Cells {
                     Ok((pos, ri, rd))
                 })
                 .collect::<Result<_>>()?;
-            for (pos, ri, rd) in results {
-                for (t, &p) in pos.iter().enumerate() {
-                    let p = slot(p as usize);
-                    let (oi, od) = (&mut ids[p * k..(p + 1) * k], &mut dist[p * k..(p + 1) * k]);
-                    for (&j, &e) in ri[t * k..(t + 1) * k].iter().zip(&rd[t * k..(t + 1) * k]) {
-                        if j == NONE || e > od[k - 1] {
-                            break;
+            // Merged in parallel over ranges of lists; each range takes the entries of every result that
+            // fall in it. Cells hold distinct rows, so a list never sees an id twice.
+            let per = nq.div_ceil(64).max(1);
+            ids.par_chunks_mut(per * k).zip(dist.par_chunks_mut(per * k)).enumerate().for_each(|(r, (ci, cd))| {
+                let lo = r * per;
+                for (pos, ri, rd) in &results {
+                    for (t, &p) in pos.iter().enumerate() {
+                        let p = slot(p as usize);
+                        if p < lo || p >= lo + ci.len() / k {
+                            continue;
                         }
-                        push_top(oi, od, j, e);
+                        let at = (p - lo) * k;
+                        let (oi, od) = (&mut ci[at..at + k], &mut cd[at..at + k]);
+                        for (&j, &e) in ri[t * k..(t + 1) * k].iter().zip(&rd[t * k..(t + 1) * k]) {
+                            if j == NONE || e > od[k - 1] {
+                                break;
+                            }
+                            push_top(oi, od, j, e);
+                        }
                     }
                 }
-            }
+            });
             cell = end;
         }
         tracker.finish();
         let node_at = |at: usize| if only.is_none() { at } else { queries[at] as usize };
-        ids.par_chunks_mut(k)
-            .zip(dist.par_chunks_mut(k))
-            .enumerate()
-            .for_each(|(at, (ri, rd))| polish(v, node_at(at), ri, rd));
+        if exact {
+            ids.par_chunks_mut(k)
+                .zip(dist.par_chunks_mut(k))
+                .enumerate()
+                .for_each(|(at, (ri, rd))| polish(v, node_at(at), ri, rd));
+        }
         let Some((nodes, _)) = only else {
             return Ok((ids, dist));
         };
         // Back to the caller's order.
         let mut by_node: Vec<(u32, u32)> = queries.iter().enumerate().map(|(p, &q)| (q, p as u32)).collect();
         by_node.sort_unstable();
-        let order: Vec<u32> = nodes
-            .iter()
-            .map(|&i| by_node.get(by_node.partition_point(|e| e.0 < i)).map_or(0, |e| e.1))
-            .collect();
+        let order: Vec<u32> =
+            nodes.iter().map(|&i| by_node.get(by_node.partition_point(|e| e.0 < i)).map_or(0, |e| e.1)).collect();
         Ok(reorder(&order, &ids, &dist, k))
     }
 

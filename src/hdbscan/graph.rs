@@ -43,7 +43,10 @@ pub(crate) fn graph_nodes(
 ) -> Result<GraphResult> {
     let n = points.n_nodes();
     let weights = points.weights();
-    let knn = KnnParams { k, method: p.graph_knn, ..Default::default() };
+    // The points are a low-dimensional layout, where the cell search is already close: NN-Descent on lists
+    // of k only, not the default pool (S19, `docs/PERFORMANCE.md`: on DBpedia's 1M x 5 layout the same
+    // 1,014 clusters in 9.6 s as with the pool of 64 in 29.9 s; without the descent a graph-path bar fails).
+    let knn = KnnParams { k, method: p.graph_knn, probes: 2, pool: k, ..Default::default() };
     let g = knn_graph(points, &knn, c)?;
     if g.len() != n {
         return Err(Error::LengthMismatch { expected: n, got: g.len() });
