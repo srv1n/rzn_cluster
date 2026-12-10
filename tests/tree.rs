@@ -117,8 +117,9 @@ fn tree_levels_and_limits() {
     assert!(Centroids::from_parts(vec![0.0], 1, Metric::Euclidean, vec![0]).is_err());
     assert!(Centroids::from_parts(vec![0.0, 1.0], 1, Metric::Euclidean, vec![1]).is_err());
     // above the limit: an error, nothing allocated
-    let big = Centroids::from_parts(vec![0.0; MAX_TREE_CLUSTERS + 1], 1, Metric::Euclidean, vec![1; MAX_TREE_CLUSTERS + 1])
-        .unwrap();
+    let big =
+        Centroids::from_parts(vec![0.0; MAX_TREE_CLUSTERS + 1], 1, Metric::Euclidean, vec![1; MAX_TREE_CLUSTERS + 1])
+            .unwrap();
     assert!(matches!(topic_tree(&big, &[10]), Err(Error::TooLarge { .. })));
 }
 
@@ -165,11 +166,8 @@ fn messy(metric: Metric) -> (Vec<f32>, Vec<Label>, usize) {
         x[40 * d + t] = 0.0;
     }
     let _ = metric;
-    let mut labels: Vec<Label> = truth
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| if i % 17 == 5 { Label::Noise } else { Label::Cluster(t) })
-        .collect();
+    let mut labels: Vec<Label> =
+        truth.iter().enumerate().map(|(i, &t)| if i % 17 == 5 { Label::Noise } else { Label::Cluster(t) }).collect();
     // a collapsed duplicate takes its representative's label, as in every output of the crate
     for i in 0..10 {
         labels[10 + i] = labels[i];
@@ -257,7 +255,8 @@ fn check_reps(v: &Vectors, l: &Labels, reps: &[Vec<u32>], per: usize, random: us
             let k = v.kept_index(row as usize).expect("excluded row picked");
             assert_eq!(v.kept()[k], row, "cluster {c}: row {row} is a collapsed duplicate");
         }
-        let kept_members = members.iter().filter(|&&m| v.kept_index(m as usize).is_some_and(|k| v.kept()[k] == m)).count();
+        let kept_members =
+            members.iter().filter(|&&m| v.kept_index(m as usize).is_some_and(|k| v.kept()[k] == m)).count();
         let first = per.min(kept_members);
         assert_eq!(r.len(), first + random.min(kept_members - first));
     }
@@ -279,7 +278,11 @@ fn representatives_are_distinct_kept_members() {
         let p = RepresentativeParams { per_cluster: 1000, diversity: 0.2, random: 0 };
         let reps = representatives(&v, &l, &p, &Control::default()).unwrap();
         let all: Vec<u32> = reps.concat();
-        assert!(all.iter().all(|r| !(10..20).contains(r) && *r != 30 && *r != 31 && (metric == Metric::Euclidean || *r != 40)), "{all:?}");
+        assert!(
+            all.iter()
+                .all(|r| !(10..20).contains(r) && *r != 30 && *r != 31 && (metric == Metric::Euclidean || *r != 40)),
+            "{all:?}"
+        );
     }
 }
 
@@ -290,14 +293,16 @@ fn diversity_zero_is_nearest_to_centroid_and_diversity_spreads() {
     let l = Labels::from_labels(&labels).unwrap();
     let c = centroids(&v, &l).unwrap();
     let ctl = Control::default();
-    let near = representatives(&v, &l, &RepresentativeParams { per_cluster: 5, diversity: 0.0, random: 0 }, &ctl).unwrap();
+    let near =
+        representatives(&v, &l, &RepresentativeParams { per_cluster: 5, diversity: 0.0, random: 0 }, &ctl).unwrap();
     let cos = |row: u32, cl: usize| -> f64 {
         let r = &x[row as usize * d..(row as usize + 1) * d];
         let n = r.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>().sqrt();
         r.iter().zip(c.row(cl).unwrap()).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>() / n
     };
     let mut pair_div = (0.0, 0.0);
-    let spread = representatives(&v, &l, &RepresentativeParams { per_cluster: 5, diversity: 0.7, random: 0 }, &ctl).unwrap();
+    let spread =
+        representatives(&v, &l, &RepresentativeParams { per_cluster: 5, diversity: 0.7, random: 0 }, &ctl).unwrap();
     for cl in 0..l.n_clusters() {
         // brute force: the five best by similarity to the centroid
         let mut all: Vec<(f64, u32)> = l
@@ -326,7 +331,11 @@ fn diversity_zero_is_nearest_to_centroid_and_diversity_spreads() {
         pair_div.0 += mean_pair(&near[cl]);
         pair_div.1 += mean_pair(&spread[cl]);
     }
-    eprintln!("mean pairwise cosine among picks: diversity 0 {:.4}, 0.7 {:.4}", pair_div.0 / l.n_clusters() as f64, pair_div.1 / l.n_clusters() as f64);
+    eprintln!(
+        "mean pairwise cosine among picks: diversity 0 {:.4}, 0.7 {:.4}",
+        pair_div.0 / l.n_clusters() as f64,
+        pair_div.1 / l.n_clusters() as f64
+    );
     assert!(pair_div.1 < pair_div.0);
 }
 
@@ -381,7 +390,8 @@ fn representatives_same_bytes_at_1_and_8_threads_cancel_progress_and_params() {
     let short = Labels::from_labels(&[Label::Cluster(0)]).unwrap();
     assert!(matches!(representatives(&v, &short, &p, &Control::default()), Err(Error::LengthMismatch { .. })));
     // per_cluster 0 gives empty lists
-    let z = representatives(&v, &l, &RepresentativeParams { per_cluster: 0, random: 0, ..p }, &Control::default()).unwrap();
+    let z =
+        representatives(&v, &l, &RepresentativeParams { per_cluster: 0, random: 0, ..p }, &Control::default()).unwrap();
     assert!(z.iter().all(Vec::is_empty));
 }
 
@@ -453,12 +463,15 @@ fn diversity_sweep() {
         row.iter().map(|a| a / n).collect()
     };
     let cosine = |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(p, q)| f64::from(*p) * f64::from(*q)).sum() };
-    println!("diversity | picks/cluster | sim to centroid | pairwise sim | coverage | dup-title picks | clusters with a dup title | distinct titles per cluster");
+    println!(
+        "diversity | picks/cluster | sim to centroid | pairwise sim | coverage | dup-title picks | clusters with a dup title | distinct titles per cluster"
+    );
     for div in [0.0f32, 0.1, 0.2, 0.3, 0.5, 0.7] {
         let p = RepresentativeParams { per_cluster: 5, diversity: div, random: 0 };
         let reps = representatives(&v, &l, &p, &Control { seed: 1, ..Default::default() }).unwrap();
         let (mut rel, mut pair, mut cov) = (0.0, 0.0, 0.0);
-        let (mut picks, mut dup_picks, mut dup_clusters, mut distinct, mut nc) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut picks, mut dup_picks, mut dup_clusters, mut distinct, mut nc) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         for (cl, r) in reps.iter().enumerate() {
             if r.len() < 5 {
                 continue;
@@ -477,7 +490,10 @@ fn diversity_sweep() {
             let members = l.members(cl as u32);
             let step = members.len().div_ceil(400);
             let sample: Vec<&u32> = members.iter().step_by(step).collect();
-            cov += sample.iter().map(|&&m| us.iter().map(|u| cosine(u, &unit(m as usize))).fold(-1.0, f64::max)).sum::<f64>()
+            cov += sample
+                .iter()
+                .map(|&&m| us.iter().map(|u| cosine(u, &unit(m as usize))).fold(-1.0, f64::max))
+                .sum::<f64>()
                 / sample.len() as f64;
             let mut names: Vec<&str> = r.iter().map(|&i| titles[i as usize].as_str()).collect();
             names.sort_unstable();

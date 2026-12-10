@@ -99,7 +99,8 @@ fn sampled_recall(v: &Vectors, data: &[f32], d: usize, g: &rzn_cluster::KnnGraph
                 }
             }
             let node = g.node_of_row(q).unwrap();
-            let h = g.neighbors(node).iter().filter(|&&j| best.iter().any(|b| b.1 == g.row(j as usize).unwrap())).count();
+            let h =
+                g.neighbors(node).iter().filter(|&&j| best.iter().any(|b| b.1 == g.row(j as usize).unwrap())).count();
             (is_noise(data, d, q), h)
         })
         .collect();
@@ -190,10 +191,13 @@ fn main() {
             let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
             println!("data {n} x {d}: generated and guarded in {:.2} s", t.elapsed().as_secs_f64());
             let refine = arg(&args, 6, 1);
-            let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
+            let p =
+                KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
             let (g, s) = knn_run(&v, &p);
             let cells = g.cells().map_or(0, |c| c.iter().max().map_or(0, |m| m + 1));
-            println!("partitioned kNN, k 15, {cells} cells (factor {factor}), {probes} probes, {refine} refinement passes: {s:.2} s");
+            println!(
+                "partitioned kNN, k 15, {cells} cells (factor {factor}), {probes} probes, {refine} refinement passes: {s:.2} s"
+            );
             let t = Instant::now();
             let (r, rt, rn) = sampled_recall(&v, &data, d, &g, 2000);
             println!(
@@ -209,10 +213,18 @@ fn main() {
             println!("data {n} x {d}, noise share {noise}");
             for (factor, probes, refine) in sweep_grid() {
                 {
-                    let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
+                    let p = KnnParams {
+                        method: KnnMethod::Partitioned,
+                        cell_factor: factor,
+                        probes,
+                        refine,
+                        ..Default::default()
+                    };
                     let (g, s) = knn_run(&v, &p);
                     let (r, rt, rn) = sampled_recall(&v, &data, d, &g, 1000);
-                    println!("factor {factor} probes {probes:>2} refine {refine}: {s:>6.2} s, recall {r:.4} (topic {rt:.4}, noise {rn:.4})");
+                    println!(
+                        "factor {factor} probes {probes:>2} refine {refine}: {s:>6.2} s, recall {r:.4} (topic {rt:.4}, noise {rn:.4})"
+                    );
                 }
             }
         }
@@ -237,12 +249,24 @@ fn main() {
             drop(bytes);
             let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
             let r = v.report();
-            println!("{path}: {} rows, {} nodes kept (excluded {}, duplicates collapsed {})", r.rows, v.kept().len(), r.excluded.len(), r.duplicate_of.len());
+            println!(
+                "{path}: {} rows, {} nodes kept (excluded {}, duplicates collapsed {})",
+                r.rows,
+                v.kept().len(),
+                r.excluded.len(),
+                r.duplicate_of.len()
+            );
             let (exact, se) = knn_run(&v, &KnnParams { method: KnnMethod::Exact, ..Default::default() });
             println!("exact: {se:.2} s, zero-distance pairs {}", exact.zero_distance_pairs());
             for (factor, probes, refine) in sweep_grid() {
                 {
-                    let p = KnnParams { method: KnnMethod::Partitioned, cell_factor: factor, probes, refine, ..Default::default() };
+                    let p = KnnParams {
+                        method: KnnMethod::Partitioned,
+                        cell_factor: factor,
+                        probes,
+                        refine,
+                        ..Default::default()
+                    };
                     let (g, s) = knn_run(&v, &p);
                     let hits: usize = (0..g.len())
                         .into_par_iter()
@@ -250,7 +274,10 @@ fn main() {
                         .sum();
                     let total: usize = (0..exact.len()).map(|i| exact.neighbors(i).len()).sum();
                     let cells = g.cells().map_or(0, |c| c.iter().max().map_or(0, |m| m + 1));
-                    println!("factor {factor} ({cells} cells) probes {probes:>2} refine {refine}: {s:>6.2} s, recall {:.4}", hits as f64 / total as f64);
+                    println!(
+                        "factor {factor} ({cells} cells) probes {probes:>2} refine {refine}: {s:>6.2} s, recall {:.4}",
+                        hits as f64 / total as f64
+                    );
                 }
             }
         }

@@ -239,7 +239,10 @@ fn quality_on_lex_fridman() {
             .unwrap_or("/Users/sarav/Downloads/side/indexes/_experiments/podcasts-lex".into()),
     );
     let mut report = String::new();
-    let sets = [("Clustering prompt", "units.f32", "units.ids.txt"), ("Document prompt", "units-doc.f32", "units-doc.ids.txt")];
+    let sets = [
+        ("Clustering prompt", "units.f32", "units.ids.txt"),
+        ("Document prompt", "units-doc.f32", "units-doc.ids.txt"),
+    ];
     let loaded: Vec<(Vec<f32>, Vec<Episode>)> = sets.iter().map(|s| load(&data, s.1, s.2)).collect();
     // Even-numbered episodes tune the parameters, odd-numbered ones are held out.
     let split = |eps: &'_ [Episode]| -> (Vec<usize>, Vec<usize>) {
@@ -284,7 +287,12 @@ fn quality_on_lex_fridman() {
     report += &format!("chosen: {best:?}\n");
     for ((label, _, _), (x, eps)) in sets.iter().zip(&loaded) {
         let (train, test) = split(eps);
-        let all: Vec<usize> = { let mut a = train.clone(); a.extend(&test); a.sort(); a };
+        let all: Vec<usize> = {
+            let mut a = train.clone();
+            a.extend(&test);
+            a.sort();
+            a
+        };
         let chapters: usize = all.iter().map(|&i| *eps[i].truth.last().unwrap() as usize + 1).sum();
         report += &format!(
             "\n{label}: {} episodes, {} passages, {:.1} true segments per episode\n",

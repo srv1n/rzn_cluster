@@ -465,11 +465,8 @@ fn refine_pass(
     c.check()?;
     let mut out_ids = try_vec(n * k, NONE)?;
     let mut out_d = try_vec(n * k, f32::INFINITY)?;
-    out_ids
-        .par_chunks_mut(BLOCK * k)
-        .zip(out_d.par_chunks_mut(BLOCK * k))
-        .enumerate()
-        .try_for_each(|(b, (oi, od))| -> Result<()> {
+    out_ids.par_chunks_mut(BLOCK * k).zip(out_d.par_chunks_mut(BLOCK * k)).enumerate().try_for_each(
+        |(b, (oi, od))| -> Result<()> {
             let mut cand: Vec<u32> = Vec::new();
             for (r, (li, ld)) in oi.chunks_exact_mut(k).zip(od.chunks_exact_mut(k)).enumerate() {
                 let i = b * BLOCK + r;
@@ -496,7 +493,8 @@ fn refine_pass(
                 }
             }
             tracker.step((oi.len() / k) as u64)
-        })?;
+        },
+    )?;
     tracker.finish();
     Ok((out_ids, out_d))
 }

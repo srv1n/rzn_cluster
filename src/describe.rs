@@ -169,12 +169,7 @@ fn pick_cluster(v: &Vectors, members: &[u32], c: u32, p: &RepresentativeParams, 
 /// let r = representatives(&v, &l, &p, &Control::default()).unwrap();
 /// assert_eq!(r[0].len(), 2);
 /// ```
-pub fn representatives(
-    v: &Vectors,
-    labels: &Labels,
-    p: &RepresentativeParams,
-    c: &Control,
-) -> Result<Vec<Vec<u32>>> {
+pub fn representatives(v: &Vectors, labels: &Labels, p: &RepresentativeParams, c: &Control) -> Result<Vec<Vec<u32>>> {
     if labels.len() != v.len() {
         return Err(Error::LengthMismatch { expected: v.len(), got: labels.len() });
     }

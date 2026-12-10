@@ -164,7 +164,8 @@ fn text_helper_and_errors() {
     let t = TermIds::from_texts(&texts, &["is"]);
     assert_eq!(t.vocab(), &["rust", "fast", "safe", "cooking", "pasta", "easy", "sauce"]);
     let docs = t.docs().unwrap();
-    let labels = Labels::from_labels(&[Label::Cluster(0), Label::Cluster(1), Label::Cluster(1), Label::Cluster(0)]).unwrap();
+    let labels =
+        Labels::from_labels(&[Label::Cluster(0), Label::Cluster(1), Label::Cluster(1), Label::Cluster(0)]).unwrap();
     let kw = keywords(&docs, &labels, &KeywordParams { top_k: 2 }).unwrap();
     assert_eq!(kw[0][0].term, 0); // "rust"
     assert_eq!(kw[1][0].term, 4); // "pasta"

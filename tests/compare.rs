@@ -68,7 +68,10 @@ fn ari_matches_scikit_learn() {
         let (a, b) = (Labels::from_labels(&a).unwrap(), Labels::from_labels(&b).unwrap());
         let s = compare(&a, &b).unwrap();
         let (d1, d2) = ((s.ari - ari).abs(), (s.ari_without_noise - ari_nn).abs());
-        println!("case{i}: ari {:.12} (sklearn {ari:.12}), without noise {:.12} ({ari_nn:.12}), scored {scored}", s.ari, s.ari_without_noise);
+        println!(
+            "case{i}: ari {:.12} (sklearn {ari:.12}), without noise {:.12} ({ari_nn:.12}), scored {scored}",
+            s.ari, s.ari_without_noise
+        );
         assert!(d1 < 1e-9 && d2 < 1e-9, "case {i}: {d1} {d2}");
         worst = worst.max(d1).max(d2);
     }
