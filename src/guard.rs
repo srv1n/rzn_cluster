@@ -54,6 +54,13 @@ pub enum Degenerate {
     NoRows,
     /// Every kept row is the same point.
     SinglePoint,
+    /// Fewer distinct kept rows than a topic map needs (`k + 1`, spec 2.11); set by `topic_map`.
+    TooFewRows {
+        /// Distinct rows needed.
+        need: u32,
+        /// Distinct rows kept.
+        got: u32,
+    },
 }
 
 /// What the guards did to the input.

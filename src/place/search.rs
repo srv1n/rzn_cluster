@@ -46,7 +46,7 @@ pub(super) fn neighbours(
     c.check()?;
     // Probe cells of each query, and the queries in order of their nearest cell.
     let cells = f.model.n_cells();
-    let width = (probes + 1).min(cells);
+    let width = probes.saturating_add(1).min(cells);
     let probe_of: Vec<u32> = if cells > 0 { probe_cells(f.model, q, width)? } else { Vec::new() };
     let mut order: Vec<u32> = (0..nq as u32).collect();
     if cells > 0 {

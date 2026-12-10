@@ -112,7 +112,7 @@ fn pick_cluster(v: &Vectors, members: &[u32], c: u32, p: &RepresentativeParams, 
     let mut taken = try_vec(n, false)?;
     let mut max_sim = try_vec(n, f32::NEG_INFINITY)?;
     let mut sim = try_vec(n, 0f32)?;
-    let mut picks: Vec<u32> = Vec::with_capacity(want + p.random);
+    let mut picks: Vec<u32> = Vec::with_capacity(want.saturating_add(p.random.min(n)));
     for round in 0..want {
         ctl.check()?;
         let mut best = usize::MAX;

@@ -153,7 +153,7 @@ pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> 
         return invalid("min_samples", "must be at least 1");
     }
     if let Some(k) = p.graph_neighbors {
-        if k + 1 < min_samples {
+        if k.saturating_add(1) < min_samples {
             return invalid("graph_neighbors", "must be at least min_samples - 1");
         }
     }

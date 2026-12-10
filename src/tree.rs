@@ -172,8 +172,8 @@ struct Level {
 ///
 /// Level 0 is the clusters. Level `l >= 1` has the number of nodes asked for in `level_sizes[l - 1]`.
 /// Because the cuts come from one dendrogram, every node of level `l` lies inside one node of level
-/// `l + 1`.
-#[derive(Debug, Clone, PartialEq)]
+/// `l + 1`. The default is the empty tree (no levels), which `topic_map` returns when there is no cluster.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TopicTree {
     levels: Vec<Level>,
     merges: Vec<Merge>,

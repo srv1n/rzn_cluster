@@ -112,6 +112,7 @@ pub fn reduce(v: &Vectors, r: &Reduction, c: &Control) -> Result<Reduced> {
     let total = n.checked_mul(m).ok_or(Error::TooLarge { what: "working copy", limit: usize::MAX, got: n })?;
     let mut out = try_vec(total, 0f32)?;
     let tracker = c.tracker(Stage::Reduce, n as u64);
+    c.check()?;
     let renormalise = matches!(r, Reduction::Truncate(_)) && v.metric() == Metric::Cosine;
     out.par_chunks_mut(BLOCK_ROWS * m).enumerate().try_for_each(|(b, block)| {
         let first = b * BLOCK_ROWS;

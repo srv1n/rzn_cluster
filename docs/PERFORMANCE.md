@@ -323,3 +323,17 @@ Commands: `clustering_space` and `graph_timing` in `tests/hdbscan_graph.rs` (`--
 kNN of the points dominates; at large `min_cluster_size` its refinement pass (quadratic in k per row) is most
 of the time. Spec 5.2's interim rule (at 1M no HDBSCAN stage longer than the kNN step): the whole graph path
 at 1M by 5 took 19.9 s against 578 s for the raw 1M by 768 kNN graph in S3 (both under load).
+
+## S13: kernel calibration (`calibrate`)
+
+M1 Pro, 10 Dec 2026, 8 threads, branch `clu-s13`, load average 7 to 10 (other projects).
+Command: `cargo test --release --test plan -- --nocapture calibrate`. `calibrate()` runs 16 single-threaded
+1,024 x 1,024 x 768 kernel calls in parallel per round, best of 3 rounds after a warm-up.
+
+| Run | GFLOP/s | Wall |
+|---|---|---|
+| 1 | 457 | 0.23 s |
+| 2 | 450 | 0.24 s |
+
+This is the rate the planner's rule 8 divides kernel operation counts by; the other time constants stay
+provisional until S14.

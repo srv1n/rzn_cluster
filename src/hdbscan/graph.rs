@@ -30,7 +30,7 @@ pub(crate) struct GraphResult {
 
 /// Neighbours per point for `min_samples` on `n` nodes: the caller's value or the default, at most n - 1.
 pub(crate) fn neighbors_for(p: &HdbscanParams, min_samples: usize, n: usize) -> usize {
-    p.graph_neighbors.unwrap_or(NEIGHBOR_FACTOR * min_samples).min(n.saturating_sub(1)).max(1)
+    p.graph_neighbors.unwrap_or(NEIGHBOR_FACTOR.saturating_mul(min_samples)).min(n.saturating_sub(1)).max(1)
 }
 
 /// HDBSCAN over the kept rows of `points` through a kNN graph of `k` neighbours.

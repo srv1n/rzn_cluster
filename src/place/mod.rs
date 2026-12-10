@@ -166,7 +166,7 @@ pub struct Staleness {
 /// # }
 /// ```
 pub fn staleness(model: &MapModel, total: &Drift, t: &StalenessThresholds) -> Staleness {
-    let all = model.fit_rows() + total.placed;
+    let all = model.fit_rows().saturating_add(total.placed);
     let placed_share = if all == 0 { 0.0 } else { total.placed as f64 / all as f64 };
     let (noise_gap, distance_ratio) = if total.placed == 0 {
         (0.0, 0.0)
@@ -215,7 +215,7 @@ fn row_key(row: &[f32]) -> u64 {
 }
 
 /// The input report after the reduction: rows excluded by the original guards keep their reasons.
-fn merged_report(raw: &InputReport, work: &InputReport) -> InputReport {
+pub(crate) fn merged_report(raw: &InputReport, work: &InputReport) -> InputReport {
     let mut counts = ReasonCounts::default();
     let excluded: Vec<(u32, Reason)> = work
         .excluded

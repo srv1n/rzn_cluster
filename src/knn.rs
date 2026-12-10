@@ -239,8 +239,8 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
         return invalid("dup_eps", "must be finite and at least 0");
     }
     let n = v.n_nodes();
-    if n < p.k + 1 {
-        return Err(Error::TooFewPoints { need: p.k + 1, got: n });
+    if n < p.k.saturating_add(1) {
+        return Err(Error::TooFewPoints { need: p.k.saturating_add(1), got: n });
     }
     let partitioned = match p.method {
         KnnMethod::Exact => false,
@@ -509,7 +509,9 @@ fn exact(
     c: &Control,
 ) -> Result<(Vec<u32>, Vec<f32>)> {
     let all: Vec<u32> = (0..v.n_nodes() as u32).collect();
-    let tracker = c.tracker(Stage::Neighbors, queries.len() as u64);
+    // A search restricted by `keep` is the near-duplicate repair, a stage of its own.
+    let stage = if keep.is_some() { Stage::Repair } else { Stage::Neighbors };
+    let tracker = c.tracker(stage, queries.len() as u64);
     c.check()?;
     let parts: Vec<(Vec<u32>, Vec<f32>)> = queries
         .par_chunks(BLOCK)
@@ -765,7 +767,8 @@ impl Cells {
         };
         let keep = only.map(|(_, keep)| keep);
         let total: usize = groups.iter().map(|g| g.1.len()).sum();
-        let tracker = c.tracker(Stage::Neighbors, total as u64);
+        let stage = if only.is_some() { Stage::Repair } else { Stage::Neighbors };
+        let tracker = c.tracker(stage, total as u64);
         c.check()?;
         let n = v.n_nodes();
         let (mut ids, mut dist) = match only {
