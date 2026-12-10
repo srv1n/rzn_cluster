@@ -23,9 +23,9 @@
 //! 8. Estimated seconds from operation counts, the kernel rate and per-step constants.
 //!
 //! `bytes_per_row` and the time constants of rule 8 were measured in S14 (`docs/PERFORMANCE.md`); `min_dim`
-//! 512 comes from eval E1 (ruling R9) and `probes` 2 from S19 (eval E2 set the recall target, 0.99). `fit_cap` keeps the owner's 1,000,000:
-//! eval E3 put every sampled fit outside the seed floor, so it gave no value to move it to; the rule 6 note
-//! says so when the default is used.
+//! 512 comes from eval E1 (ruling R9), `probes` 2 and the kNN pool terms from S19. `fit_cap` keeps the
+//! owner's 1,000,000: eval E3 put every sampled fit outside the seed floor, so it gave no value to move it
+//! to; the rule 6 note says so when the default is used.
 
 use crate::error::{Result, invalid};
 use crate::hdbscan::HdbscanPath;
@@ -214,7 +214,7 @@ pub struct PlanLimits {
     /// Rule 1: largest fit searched exactly (S3: 30,000).
     pub exact_below: usize,
     /// Rule 1: probes of the partitioned search: 2 (S19: the search only seeds NN-Descent, which brings
-    /// recall to the 0.99 eval E2 asks for; S15 had 16 for the search alone, S3 had 8).
+    /// recall toward the 0.99 eval E2 asks for; S15 had 16 for the search alone, S3 had 8).
     pub probes: usize,
     /// Rule 2: working memory per fitted row, beyond the input and any working copy, scratch excluded
     /// (S14 on the M1 Pro, counting allocator: 579 bytes per row between 100k and 1M by 768, whose whole

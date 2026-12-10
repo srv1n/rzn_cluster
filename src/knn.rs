@@ -59,8 +59,8 @@ pub struct KnnParams {
     /// Cells per square root of the kept rows when `cells` is `None`.
     pub cell_factor: f32,
     /// Nearest other cells searched for each row, besides its own, for the lists the descent starts from.
-    /// Default 2 (S19, `docs/BENCHMARKS.md`): the descent, not the cell search, brings recall to the
-    /// 0.99 that eval E2 (`docs/SCALE.md`, section 4) found the clusters need. With `refine` 0 the cell
+    /// Default 2 (S19, `docs/BENCHMARKS.md`): the descent, not the cell search, brings recall toward the
+    /// 0.99 that eval E2 (`docs/SCALE.md`, section 4) found the clusters need (see `pool`). With `refine` 0 the cell
     /// search alone gives the graph, and S15's 16 probes reached 0.991 on E2's set.
     pub probes: usize,
     /// Rows within this distance of an earlier kept row are collapsed onto it (0 turns this off).
@@ -72,7 +72,7 @@ pub struct KnnParams {
     pub refine: usize,
     /// Neighbours kept per node while a partitioned graph is built (at least `k`); the nearest `k` of
     /// them are returned. Recall, time and memory rise with it: the descent's time a little slower than
-    /// its square, its working memory by about 17 to 24 bytes per row and entry. Default 64, the largest
+    /// its square, its working memory by about 19 to 20 bytes per row and entry. Default 64, the largest
     /// pool whose working memory meets spec 5.3 at 1M rows (S19, `docs/BENCHMARKS.md`: 1.19 GB on DBpedia
     /// against the 1.2 GB target). It reaches eval E2's 0.99 recall on 200,000 arXiv rows (0.996) but not
     /// on 1M DBpedia rows (0.984; 0.99 there needs 80, at 1.57 GB).
