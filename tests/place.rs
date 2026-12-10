@@ -403,7 +403,7 @@ fn drift_and_staleness() {
         place(&f.model, &f.v, &Vectors::new(&near, d, Metric::Cosine).unwrap(), &PlaceParams::default(), &c).unwrap();
     let pf =
         place(&f.model, &f.v, &Vectors::new(&far, d, Metric::Cosine).unwrap(), &PlaceParams::default(), &c).unwrap();
-    let none = StalenessThresholds::default();
+    let none = StalenessThresholds { max_placed_share: None, ..Default::default() };
     let sn = staleness(&f.model, &pn.drift, &none);
     let sf = staleness(&f.model, &pf.drift, &none);
     eprintln!("near: {sn:?}\nfar: {sf:?}");
@@ -415,7 +415,7 @@ fn drift_and_staleness() {
     assert_eq!(total.placed, 1000);
     let st = staleness(&f.model, &total, &StalenessThresholds { max_placed_share: Some(0.3), ..Default::default() });
     assert!(st.rebuild_recommended && st.hard.is_none());
-    let ratio = StalenessThresholds { max_distance_ratio: Some(sn.distance_ratio * 1.01), ..Default::default() };
+    let ratio = StalenessThresholds { max_distance_ratio: Some(sn.distance_ratio * 1.01), ..none.clone() };
     assert!(!staleness(&f.model, &pn.drift, &ratio).rebuild_recommended);
     assert!(staleness(&f.model, &pf.drift, &ratio).rebuild_recommended);
     // Hard reasons.
