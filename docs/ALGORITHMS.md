@@ -164,3 +164,78 @@ machine (no network download was made), so the second public data set is scikit-
 cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
 `sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
 15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
+
+## S8: centroids, topic tree, representatives
+
+Code: `src/tree.rs`, `src/describe.rs`; tests: `tests/tree.rs` (representative tests are there too);
+reference: `tests/reference/tree/`.
+
+**Centroids.** Per cluster, the mean of its kept rows in `f64`, each row weighted by its duplicate count
+(spec 2.11), rows normalised first and the mean re-normalised under cosine. A collapsed duplicate is not
+visited itself (its mass is in the weight of the row that stands for it) and excluded rows are skipped, so
+`sizes()` is the weighted cluster size. One Rayon task per cluster, so the bytes do not depend on threads.
+
+**Topic tree.** Ward's criterion on the centroids, weighted by size, by the nearest-neighbour chain
+(Murtagh 1983) on a condensed `f64` matrix of Ward costs `S = 2 n_i n_j / (n_i + n_j) |c_i - c_j|^2`, updated
+by the Lance-Williams recurrence `S(k, ij) = ((n_k + n_i) S(k,i) + (n_k + n_j) S(k,j) - n_k S(i,j)) / (n_k + n_i + n_j)`;
+height `sqrt(S)`, scipy's convention. Each height is clamped to at least its children's, so a parent never
+sorts before a child through rounding; each cut is "apply the first `m - c` merges", so cuts are nested by
+construction (tested: every node's parent equals the cut above, and sizes add up). Memory is
+`m (m - 1) / 2 * 8` bytes: **limit `MAX_TREE_CLUSTERS` = 10,000 clusters (400 MB)**; more returns
+`Error::TooLarge` before any allocation. `level_sizes` must be strictly decreasing; entries not below the
+number of clusters are dropped, so a small map gives fewer levels, not an error.
+
+**Ward bar (spec 6.2), `cargo test --release --test tree`.** scipy's `linkage(method="ward")` takes
+observations, not weighted centroids, so the reference (`make_tree_fixtures.py`) does two things:
+
+- unit weights: scipy on the 150 points themselves;
+- weights 1 to 5 (120 centroids): scipy on the points with centroid i repeated `w_i` times. Coincident points
+  merge first at height 0; those `sum(w_i - 1)` zero-height merges are dropped and the rest are exactly the
+  weighted Ward heights. Cuts come from `cut_tree` on the repeated set, read at each centroid's first copy.
+- A brute-force numpy Lance-Williams on the weighted centroids (O(m^3), from the recurrence, no scipy) is
+  asserted equal to scipy in the script (heights to 1e-9, partitions identical), so the fixture is checked
+  two ways.
+
+| Case | Worst relative height difference to scipy (bar 1e-4) | ARI of the cuts at 50, 10, 3 |
+|---|---|---|
+| unit, 150 centroids | 5.7e-8 | 1, 1, 1 |
+| weighted, 120 centroids | 5.4e-8 | 1, 1, 1 |
+
+(The fixtures store heights as `f32`, which is the 5e-8 floor.)
+
+**Representatives.** Greedy maximal marginal relevance (Carbonell and Goldstein 1998) per cluster: first
+pick = nearest the centroid, then `sim(x, centroid) - diversity * max sim(x, picked)`, ties to the lowest
+row id. Candidates are the kept rows themselves: never an excluded row, never a collapsed duplicate (the row
+standing for a group may be picked). `random` further members come from the cluster's remaining candidates
+by a partial Fisher-Yates with the stream `(seed, Describe, cluster)`. Under Euclidean the similarity is
+`-distance / r` with `r` the mean distance to the centroid. Tests: picks distinct, members, never excluded or
+collapsed (cosine and Euclidean); `diversity` 0 equals the brute-force nearest-to-centroid list; seeded and
+distinct random members; identical bytes at 1 and 8 threads; cancel; progress. A new `Stage::Describe`
+(id 13) was added to `control.rs` for progress.
+
+**Default `diversity` = 0.5 (A2).** Chosen on the private parenting-questions sample (162,651 rows by 768,
+cosine, 160,837 kept after exact duplicates). HDBSCAN labels for it were not available, so the clusters are
+the crate's k-means (cosine, 50 rounds, seed 1) at k = 100, 300 and 1,000. Ignored test:
+`RZN_SAMPLE_VECTORS=... RZN_SAMPLE_TITLES=... RZN_SAMPLE_K=300 cargo test --release --test tree -- --ignored --nocapture diversity_sweep`.
+Five picks per cluster; per diversity, averaged over clusters (all have at least 5 rows). "Dup-title picks" is
+the share of picks whose title, after lower-casing and replacing every non-alphanumeric run by one space,
+equals another pick's in the same cluster. "Coverage" is the mean, over up to 400 sampled cluster rows, of the
+best cosine to a pick. Load average 5 to 16 during the runs.
+
+| k | diversity | sim to centroid | pairwise sim | coverage | dup-title picks | clusters with a dup title |
+|---|---|---|---|---|---|---|
+| 300 | 0 | 0.9838 | 0.9790 | 0.9512 | 11.1% | 32.0% |
+| 300 | 0.1 | 0.9837 | 0.9756 | 0.9520 | 6.1% | 17.7% |
+| 300 | 0.2 | 0.9832 | 0.9722 | 0.9527 | 2.3% | 6.0% |
+| 300 | 0.3 | 0.9827 | 0.9694 | 0.9530 | 1.2% | 2.7% |
+| 300 | 0.5 | 0.9804 | 0.9618 | 0.9530 | 0.4% | 0.7% |
+| 300 | 0.7 | 0.9735 | 0.9463 | 0.9516 | 0.0% | 0.0% |
+| 100 | 0 / 0.3 / 0.5 / 0.7 | 0.9824 / 0.9812 / 0.9782 / 0.9700 | 0.9781 / 0.9673 / 0.9575 / 0.9396 | 0.9448 / 0.9468 / 0.9467 / 0.9448 | 10.4% / 0.4% / 0.0% / 0.0% | 34% / 2% / 0% / 0% |
+| 1,000 | 0 / 0.3 / 0.5 / 0.7 | 0.9844 / 0.9835 / 0.9814 / 0.9759 | 0.9776 / 0.9698 / 0.9630 / 0.9504 | 0.9573 / 0.9588 / 0.9590 / 0.9582 | 10.9% / 2.3% / 0.4% / 0.1% | 29.3% / 6.0% / 1.1% / 0.2% |
+
+Rule: the smallest diversity that keeps near-identical titles among the picks at or under 1% at every k
+while coverage stays within 0.0002 of its maximum. Coverage peaks at 0.3 to 0.5 and falls at 0.7, where the
+similarity to the centroid also drops by 0.01. At 0.3 the k = 1,000 run still shows 2.3% duplicate titles; at
+0.5 it is 0.4%, at a cost of 0.003 of cosine to the centroid against diversity 0. The embeddings are
+concentrated (the five nearest rows already have pairwise cosine 0.98), so the useful range of the penalty is
+narrow. Re-check when S7's HDBSCAN labels are available; the sweep is one run per k.

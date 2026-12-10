@@ -70,6 +70,8 @@ pub enum Stage {
     Place,
     /// Refinement of an approximate kNN graph through neighbours of neighbours.
     Refine,
+    /// Choosing representative rows.
+    Describe,
 }
 
 impl Stage {
@@ -88,6 +90,7 @@ impl Stage {
             Stage::Condense => 10,
             Stage::Place => 11,
             Stage::Refine => 12,
+            Stage::Describe => 13,
         }
     }
 }
