@@ -11,3 +11,18 @@
   they kept from earlier.
 - Reference: `sklearn.metrics.adjusted_rand_score`, fixtures in `tests/reference/compare/`; the largest
   difference over five cases is 5.6e-17 (bar 1e-9).
+
+## S9: keywords (`keywords.rs`, spec 2.8)
+
+- Class TF-IDF as in BERTopic's `ClassTfidfTransformer` with default settings: score of term t in cluster c =
+  (count of t in c / tokens in c) x ln(1 + A / count of t over all clusters), with A the mean token count per
+  cluster. Noise and excluded rows are not a class and are not counted. Ties go to the lower term id.
+- Input is term ids in a borrowed CSR (`TermDocs`). `TermIds::from_texts` is the helper for `&str` documents
+  (lower-case, split on non-alphanumerics, stop list; ids by first appearance).
+- No cluster-by-term matrix: one pass for per-term totals and per-cluster token counts, then each cluster is
+  counted in a per-thread `u64` array of vocabulary size and cleared through the list of terms it touched. Memory
+  is O(vocabulary x threads) plus the output.
+- Reference: `bertopic` is not installed, so `tests/reference/keywords/make_keywords.py` reimplements its
+  published `ClassTfidfTransformer` formula in numpy. Top 10 ids identical; all 3,093 non-zero scores agree.
+- 1M documents x 20 tokens, 1,000 clusters, 50,000 terms, 8 threads: 0.19 s, peak extra heap 5.9 MB against
+  195 MB for a matrix of `u32` counts (M1 Pro, load average 70 to 110 from other jobs).
