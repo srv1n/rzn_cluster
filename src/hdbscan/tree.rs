@@ -401,6 +401,12 @@ pub(crate) fn clusters_from_edges(
         persistence.push(if s.is_infinite() || denom <= 0.0 { 1.0 } else { (s / denom).clamp(0.0, 1.0) as f32 });
     }
     tracker.finish();
-    tracing::debug!(n, clusters = n_sel, tree_clusters = k, elapsed_ms = start.elapsed().as_millis() as u64, "condense");
+    tracing::debug!(
+        n,
+        clusters = n_sel,
+        tree_clusters = k,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "condense"
+    );
     Ok(NodeClusters { labels, strength, persistence })
 }

@@ -70,7 +70,8 @@ fn duplicate_weights_match_uncollapsed_rows() {
         assert_eq!(v.report().kept as usize, n, "{name}: every original row is kept once");
         for p in settings() {
             let ms = p.min_samples.unwrap_or(p.min_cluster_size);
-            let (raw, raw_weight) = exact_nodes(&expanded, d, Metric::Euclidean, &vec![1; rows], ms, &p, &Control::default()).unwrap();
+            let (raw, raw_weight) =
+                exact_nodes(&expanded, d, Metric::Euclidean, &vec![1; rows], ms, &p, &Control::default()).unwrap();
             let want = canonical(raw.labels.iter().copied());
             let got = hdbscan(&v, &p, &Control::default()).unwrap();
             let got_ids: Vec<u32> = (0..rows)

@@ -89,7 +89,13 @@ pub(crate) fn core_distances(
     }
 }
 
-fn core_with<D: Dist>(x: &[f32], dim: usize, weights: &[u32], min_samples: usize, tracker: &Tracker) -> Result<Vec<f32>> {
+fn core_with<D: Dist>(
+    x: &[f32],
+    dim: usize,
+    weights: &[u32],
+    min_samples: usize,
+    tracker: &Tracker,
+) -> Result<Vec<f32>> {
     let n = weights.len();
     let mut core = try_vec(n, 0f32)?;
     core.par_chunks_mut(ROWS).enumerate().try_for_each(|(chunk, out)| -> Result<()> {

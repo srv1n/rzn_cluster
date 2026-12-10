@@ -6,7 +6,9 @@
 
 mod common;
 use common::{Gen, ari, ids};
-use rzn_cluster::{Clustering, Control, Error, HdbscanParams, Label, Metric, Progress, Selection, Stage, Vectors, hdbscan};
+use rzn_cluster::{
+    Clustering, Control, Error, HdbscanParams, Label, Metric, Progress, Selection, Stage, Vectors, hdbscan,
+};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,8 +301,10 @@ fn timing_30k_5d() {
         Ok(path) => {
             let bytes = std::fs::read(path).unwrap();
             let nl = bytes.iter().position(|&b| b == b'\n').unwrap();
-            let h: Vec<String> = std::str::from_utf8(&bytes[..nl]).unwrap().split_whitespace().map(String::from).collect();
-            let x: Vec<f32> = bytes[nl + 1..].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let h: Vec<String> =
+                std::str::from_utf8(&bytes[..nl]).unwrap().split_whitespace().map(String::from).collect();
+            let x: Vec<f32> =
+                bytes[nl + 1..].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             (x, h[2].parse().unwrap())
         }
         Err(_) => (common::mixture(30_000, 5, 40, 0.3, 9).0, 5),
