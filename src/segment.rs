@@ -81,11 +81,12 @@ pub fn segment(passages: &Vectors, p: &SegmentParams) -> Result<Vec<usize>> {
     let d = passages.dim();
     let mut rows: Vec<usize> = Vec::new();
     let mut inv: Vec<f64> = Vec::new();
+    let mut buf = Vec::new();
     for i in 0..n {
         if passages.kept_index(i).is_none() {
             continue;
         }
-        let Some(row) = passages.row(i) else { continue };
+        let row = passages.row_values(i, &mut buf);
         let norm = row.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
         if norm > 0.0 && norm.is_finite() {
             rows.push(i);
@@ -96,16 +97,15 @@ pub fn segment(passages: &Vectors, p: &SegmentParams) -> Result<Vec<usize>> {
     if m < 2 {
         return Ok(vec![0]);
     }
-    let row_of = |k: usize| passages.row(rows[k]).unwrap_or(&[]);
 
     // sim[g] for the gap before kept passage g (g = 1..m); sums are updated as the gap moves right.
     let mut sim = try_vec(m, 0f64)?;
     let mut before = try_vec(d, 0f64)?;
     let mut after = try_vec(d, 0f64)?;
     let w = p.window;
-    let add = |acc: &mut [f64], k: usize, sign: f64| {
+    let mut add = |acc: &mut [f64], k: usize, sign: f64| {
         let s = sign * inv[k];
-        for (a, &x) in acc.iter_mut().zip(row_of(k)) {
+        for (a, &x) in acc.iter_mut().zip(passages.row_values(rows[k], &mut buf)) {
             *a += s * x as f64;
         }
     };

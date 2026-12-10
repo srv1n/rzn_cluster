@@ -34,11 +34,11 @@ pub use kmeans::{KMeansFit, KMeansParams, kmeans};
 pub use knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
 pub use layout::{Layout, LayoutParams, Optimizer, layout};
 pub use place::{
-    Drift, HardReason, MapModel, ModelParams, ModelParts, ModelSetup, NOISE_NODE, PlaceParams, Placement, Staleness,
-    StalenessThresholds, place, staleness,
+    Drift, HardReason, MODEL_FORMAT_VERSION, MapModel, ModelParams, ModelParts, ModelSetup, NOISE_NODE, PlaceParams,
+    Placement, Staleness, StalenessThresholds, place, staleness,
 };
 pub use plan::{Budget, Hints, Machine, Plan, PlanLimits, PlanNote, calibrate, plan, total_ram};
-pub use reduce::{Reduced, Reduction, reduce};
+pub use reduce::{Reduced, Reduction, quantise, reduce};
 pub use segment::{SegmentParams, segment};
 pub use topic_map::{ClusterSpace, MapReport, Origin, TopicMap, TopicMapParams, topic_map};
 pub use tree::{Centroids, MAX_TREE_CLUSTERS, Merge, TopicTree, centroids, topic_tree};

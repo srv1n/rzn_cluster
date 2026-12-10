@@ -303,11 +303,11 @@ fn count_zero(v: &Vectors, g: &KnnGraph) -> u64 {
     let cosine = v.metric() == Metric::Cosine;
     (0..g.len())
         .into_par_iter()
-        .map(|i| {
+        .map_init(Vec::new, |buf, i| {
             let scale = if cosine {
                 1.0
             } else {
-                let row = v.row(g.rows[i] as usize).unwrap_or(&[]);
+                let row = v.row_values(g.rows[i] as usize, buf);
                 row.iter().map(|x| x * x).sum::<f32>().sqrt()
             };
             g.distances(i).iter().filter(|&&d| d <= f32::EPSILON * scale).count() as u64
@@ -391,6 +391,7 @@ fn refine(v: &Vectors, q: &[f32], ids: &mut [u32], dist: &mut [f32], k: usize) {
     let d = v.dim();
     let half = if v.metric() == Metric::Cosine { 0.5 } else { 1.0 };
     let mut pairs: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut buf = Vec::new();
     for (qi, (ri, rd)) in ids.chunks_exact_mut(k).zip(dist.chunks_exact_mut(k)).enumerate() {
         let qrow = &q[qi * d..(qi + 1) * d];
         pairs.clear();
@@ -398,7 +399,7 @@ fn refine(v: &Vectors, q: &[f32], ids: &mut [u32], dist: &mut [f32], k: usize) {
             if cid == NONE {
                 break;
             }
-            let (row, scale) = v.node_row(cid as usize);
+            let (row, scale) = v.node_row(cid as usize, &mut buf);
             let e: f32 = qrow.iter().zip(row).map(|(&a, &b)| (a - b * scale) * (a - b * scale)).sum();
             pairs.push((e * half, cid));
         }
@@ -412,9 +413,10 @@ fn refine(v: &Vectors, q: &[f32], ids: &mut [u32], dist: &mut [f32], k: usize) {
 
 /// Squared distance of two kept nodes as the search measures it: squared Euclidean, or 1 - cosine
 /// computed as half the squared distance of the unit rows (the same formula as [`refine`]).
-fn node_dist(v: &Vectors, a: usize, b: usize) -> f32 {
-    let (ra, sa) = v.node_row(a);
-    let (rb, sb) = v.node_row(b);
+/// `bufs` are scratch for an int8 working copy.
+fn node_dist(v: &Vectors, a: usize, b: usize, bufs: &mut (Vec<f32>, Vec<f32>)) -> f32 {
+    let (ra, sa) = v.node_row(a, &mut bufs.0);
+    let (rb, sb) = v.node_row(b, &mut bufs.1);
     let half = if v.metric() == Metric::Cosine { 0.5 } else { 1.0 };
     let mut acc = [0f32; 8];
     let (ca, cb) = (ra.chunks_exact(8), rb.chunks_exact(8));
@@ -479,6 +481,7 @@ fn refine_pass(
     out_ids.par_chunks_mut(BLOCK * k).zip(out_d.par_chunks_mut(BLOCK * k)).enumerate().try_for_each(
         |(b, (oi, od))| -> Result<()> {
             let mut cand: Vec<u32> = Vec::new();
+            let mut bufs = (Vec::new(), Vec::new());
             for (r, (li, ld)) in oi.chunks_exact_mut(k).zip(od.chunks_exact_mut(k)).enumerate() {
                 let i = b * BLOCK + r;
                 let own = &ids[i * k..(i + 1) * k];
@@ -497,7 +500,7 @@ fn refine_pass(
                     if j as usize == i || own.contains(&j) {
                         continue;
                     }
-                    let e = node_dist(v, i, j as usize);
+                    let e = node_dist(v, i, j as usize, &mut bufs);
                     if e <= ld[k - 1] {
                         push_top(li, ld, j, e);
                     }

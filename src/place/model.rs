@@ -15,6 +15,11 @@ const EXACT_BELOW: usize = 30_000;
 /// Label of a noise node in [`ModelParts::labels`].
 pub const NOISE_NODE: u32 = u32::MAX;
 
+/// The format of [`ModelParts`] this crate writes. Version 1 is the format before the int8 working copy
+/// (no [`ModelParts::int8_scales`]); [`MapModel::from_parts`] still reads it. Version 2 adds the int8
+/// scales.
+pub const MODEL_FORMAT_VERSION: u32 = 2;
+
 /// What new rows must come from for a model to apply: the embedding model, metric, input dimension and
 /// reduction. A difference is a hard reason to rebuild (see [`crate::staleness`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +71,9 @@ impl Default for ModelParams {
 /// kNN graph); per-node arrays are indexed by it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelParts {
+    /// Format version: [`MODEL_FORMAT_VERSION`] when written by this crate; 1 for a model stored before
+    /// the int8 working copy existed (its `int8_scales` is empty).
+    pub version: u32,
     /// See [`ModelSetup`].
     pub embedder: String,
     /// The metric.
@@ -74,6 +82,9 @@ pub struct ModelParts {
     pub input_dim: usize,
     /// The reduction; the working dimension is `m` for `Truncate(m)`, else `input_dim`.
     pub reduction: Reduction,
+    /// For [`Reduction::Int8`]: the per-dimension scales fixed at fit time (ruling R14), one per input
+    /// dimension; new rows are quantised with them ([`crate::quantise`]). Empty for other reductions.
+    pub int8_scales: Vec<f32>,
     /// Rows of the fitted vectors (including excluded and collapsed rows).
     pub fitted_rows: usize,
     /// The fitted row of each node.
@@ -170,6 +181,8 @@ impl MapModel {
             (Reduction::None, None) => fitted.dim(),
             (Reduction::None, Some(d)) if d == fitted.dim() => d,
             (Reduction::Truncate(m), Some(d)) if m == fitted.dim() && d >= m => d,
+            (Reduction::Int8, None) => fitted.dim(),
+            (Reduction::Int8, Some(d)) if d == fitted.dim() => d,
             _ => {
                 return invalid(
                     "input_dim",
@@ -185,6 +198,12 @@ impl MapModel {
         if !(p.dup_eps >= 0.0 && p.dup_eps.is_finite()) {
             return invalid("dup_eps", "must be finite and at least 0");
         }
+        let int8_scales = match (p.reduction, fitted.int8_scales()) {
+            (Reduction::Int8, Some(s)) => s.to_vec(),
+            (Reduction::Int8, None) => return mismatch("Int8 needs the fitted int8 working copy".into()),
+            (_, None) => Vec::new(),
+            (r, Some(_)) => return mismatch(format!("{r:?} with fitted vectors that are an int8 working copy")),
+        };
         let mut node_rows = try_vec(n, 0u32)?;
         let mut kept_of_node = try_vec(n, 0u32)?;
         for i in 0..n {
@@ -228,10 +247,12 @@ impl MapModel {
         };
         let curve = curve::fit(p.layout.min_dist, p.layout.spread);
         let parts = ModelParts {
+            version: MODEL_FORMAT_VERSION,
             embedder: p.embedder.clone(),
             metric: fitted.metric(),
             input_dim,
             reduction: p.reduction,
+            int8_scales,
             fitted_rows: rows,
             node_rows,
             node_weights,
@@ -264,11 +285,15 @@ impl MapModel {
     }
 
     /// A model from stored arrays. Checks every length and range; fails with [`Error::InvalidParam`]
-    /// naming the first field that is inconsistent.
+    /// naming the first field that is inconsistent. Reads format versions 1 and 2
+    /// ([`MODEL_FORMAT_VERSION`]).
     pub fn from_parts(p: ModelParts) -> Result<MapModel> {
         let n = p.node_rows.len();
+        if !(1..=MODEL_FORMAT_VERSION).contains(&p.version) {
+            return invalid("version", format!("{} is not a known format (1 to {MODEL_FORMAT_VERSION})", p.version));
+        }
         let dim = match p.reduction {
-            Reduction::None => p.input_dim,
+            Reduction::None | Reduction::Int8 => p.input_dim,
             Reduction::Truncate(m) => m,
         };
         if dim == 0 || dim > p.input_dim {
@@ -277,6 +302,17 @@ impl MapModel {
         let len = |name: &'static str, got: usize, want: usize| -> Result<()> {
             if got == want { Ok(()) } else { invalid(name, format!("has {got} values, expected {want}")) }
         };
+        if p.reduction == Reduction::Int8 {
+            if p.version < 2 {
+                return invalid("reduction", format!("Int8 needs format version 2, not {}", p.version));
+            }
+            len("int8_scales", p.int8_scales.len(), dim)?;
+            if p.int8_scales.iter().any(|s| !(s.is_finite() && *s >= 0.0)) {
+                return invalid("int8_scales", "must be finite and at least 0");
+            }
+        } else {
+            len("int8_scales", p.int8_scales.len(), 0)?;
+        }
         len("node_weights", p.node_weights.len(), n)?;
         len("labels", p.labels.len(), n)?;
         len("strength", p.strength.len(), n)?;
@@ -415,9 +451,15 @@ impl MapModel {
     /// Values per working vector (after the reduction).
     pub fn dim(&self) -> usize {
         match self.p.reduction {
-            Reduction::None => self.p.input_dim,
+            Reduction::None | Reduction::Int8 => self.p.input_dim,
             Reduction::Truncate(m) => m,
         }
+    }
+
+    /// The int8 scales fixed at fit time, for [`Reduction::Int8`] models: pass them to
+    /// [`crate::quantise`] to rebuild the fitted working vectors from the raw fitted rows.
+    pub fn int8_scales(&self) -> Option<&[f32]> {
+        (self.p.reduction == Reduction::Int8).then_some(&self.p.int8_scales[..])
     }
 
     /// Fitted rows on the map: rows that were not excluded, duplicates included.

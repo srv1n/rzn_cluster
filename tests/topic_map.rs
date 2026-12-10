@@ -172,7 +172,7 @@ fn fit_on_a_sample_places_the_rest() {
     let data = noisy(n, d, 9);
     let v = Vectors::new(&data, d, Metric::Cosine).unwrap();
     for reduction in [None, Some(24)] {
-        let limits = PlanLimits { fit_cap: 1_200, min_dim: 24, ..Default::default() };
+        let limits = PlanLimits { fit_cap: 1_200, min_dim: 24, int8: false, ..Default::default() };
         let mut m = machine();
         let dims = match reduction {
             Some(x) => {

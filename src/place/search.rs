@@ -195,6 +195,7 @@ fn exact(f: &Fitted, qrows: &[f32], ids: &[u32], kk: usize, k: usize, d: usize) 
     let half = if cosine { 0.5 } else { 1.0 };
     let mut oi = vec![NONE; nq * k];
     let mut od = vec![f32::INFINITY; nq * k];
+    let mut buf = Vec::new();
     for r in 0..nq {
         let qrow = &qrows[r * d..(r + 1) * d];
         let (li, ld) = (&mut oi[r * k..(r + 1) * k], &mut od[r * k..(r + 1) * k]);
@@ -202,7 +203,7 @@ fn exact(f: &Fitted, qrows: &[f32], ids: &[u32], kk: usize, k: usize, d: usize) 
             if node == NONE {
                 break;
             }
-            let (row, scale) = f.v.node_row(f.kept_of_node[node as usize] as usize);
+            let (row, scale) = f.v.node_row(f.kept_of_node[node as usize] as usize, &mut buf);
             let e: f32 = qrow.iter().zip(row).map(|(&a, &b)| (a - b * scale) * (a - b * scale)).sum::<f32>() * half;
             push_top(li, ld, node, e);
         }

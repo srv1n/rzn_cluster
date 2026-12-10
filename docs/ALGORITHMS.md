@@ -157,8 +157,8 @@ count; excluded rows stay excluded and row ids are those of the original input. 
 
 ### Parameters
 
-`Reduction::None` or `Truncate(m)` with `1 <= m <= dim`. The planner chooses m (rule 4, `min_dim` 256 provisional
-until eval E1).
+`Reduction::None`, `Int8` (part P1 below) or `Truncate(m)` with `1 <= m <= dim`. The planner chooses (rule 4: int8
+first, then m not below `min_dim` 512, set by eval E1, ruling R9).
 
 ## 6. Layout (`src/layout/`, spec 2.5)
 
@@ -768,14 +768,14 @@ at or below it every row is fitted even when nothing fits, and rule 6's note say
 | 1 | Supplied neighbours: `knn: None` (and no reduction or sampling: the graph fixes the rows). Else fitted rows at most `exact_below`: `Exact`, else `Partitioned` with `probes`. | 30,000 and 8 (S3) |
 | 2 | peak = working copy + `bytes_per_row` x fitted rows + cores x (gathered 1,024-row block + 4,096-row cell + one 1,024 x 4,096 output block) x 4 bytes, plus one placement chunk (32,768 rows: raw and reduced values, neighbour lists) when sampling. Working copy: the sample (fit x m x 4) when sampling; else n x m x 4 when truncating or when the input is not in RAM (`Machine::input_in_ram = false`, a memory-mapped file); else 0. Must be at most RAM less `reserve_bytes`. | 700 bytes per row, 2 GB reserve: **provisional** (S14) |
 | 3 | Full dimension when rule 2 and the budget hold. | |
-| 4 | Else the largest allowed Matryoshka size that satisfies both; the note compares the full dimension's need with the limit. | `min_dim` 256: **provisional** (E1) |
-| 6 | Above `fit_cap`: fit on `fit_cap` rows at the first size that fits; if none fits, the largest sample that fits at the smallest size (binary search, at least `k + 1`). | `fit_cap` 1,000,000: **provisional** (E3) |
+| 4 | Else the int8 working copy (part P1), then the largest allowed Matryoshka size, whichever first satisfies both (ruling R9); the note compares the full dimension's need with the limit. | `min_dim` 512 (E1, R9) |
+| 6 | Above `fit_cap`: fit on `fit_cap` rows at the first size that fits; if none fits, the candidate (int8 or a size) that allows the largest sample (binary search, at least `k + 1`). | `fit_cap` 1,000,000: **provisional** (E3) |
 | 7 | Fitted rows at most `hdbscan_exact_below`: `HdbscanPath::Exact`, else `Graph` (S7's `HdbscanPath`). | 30,000 (S6, S7) |
 | 8 | Seconds from operation counts: kNN (exact `2 f^2 m`; partitioned: training, assignment, join over `probes + 1` cells, refinement at a quarter of the kernel rate) and the layout starts at `kernel_gflops`; two layouts at `epoch_core_seconds` per node and epoch; HDBSCAN at `pair_core_seconds` per pair (exact) or `graph_row_core_seconds` per row; one pass over the input at `copy_bytes_per_second`; placing the rest (search and a third of the epochs). `None` without a kernel rate; a budget without a rate is ignored with a note. | 1e-6, 4e-9, 1e-5, 5e9: **provisional** (S14) |
 
 Every rule that fires adds a `PlanNote { rule, value, limit, text }` with the two numbers it compared, for
-example `rule 4: full dimension needs 4.0 GB, 3.0 GB available; truncated to 256, min_dim 256 (provisional
-until E1)`; a threshold at its provisional default says so in the note. With the input in RAM, truncation
+example `rule 4: full dimension needs 4.0 GB, 4.0 GB available; int8 working copy at 768 values (ruling R9),
+1.7 GB`; a threshold at its provisional default says so in the note. With the input in RAM, truncation
 costs memory (a copy where the full dimension needs none), so only time can make it worth it; with a mapped
 input it shrinks the copy. A sampled fit at full dimension needs no copy of all rows (the rest are placed
 chunk by chunk, read in row order), so above `fit_cap` the plan usually keeps full precision.
@@ -850,3 +850,34 @@ crate-visible.
 `TopicMapParams` (every field is documented in rustdoc): `knn`, `map`, `cluster_space` (default a 5-D layout with
 `min_dist` 0), `hdbscan`, `level_sizes: [50, 10]`, `representatives`, `place`, `embedder`, `plan`, `machine`,
 `ram_cap`, `budget`, `hints`, `neighbors`. `PlanLimits` holds the planner's thresholds (listed in `docs/SCALE.md`).
+
+## P1: int8 working copy (`reduce.rs`, `data.rs`, `linalg.rs`, spec 12 rulings R9 and R14)
+
+### Paper
+
+Scalar quantisation of embeddings, as surveyed in Hugging Face's "Binary and Scalar Embedding Quantization" (retrieval
+figures). The case for topic maps is the owner's eval E1 on EmbeddingGemma 2: per-dimension int8 stays inside the
+seed-to-seed floor of the full vectors on every measure (kNN recall@15 0.906 against 0.909; ARI 0.587 and 0.947
+against floors of 0.583 to 0.593 and 0.933 to 0.951). Numbers and source are in `docs/SCALE.md`, section 2.
+
+### Where it differs from the reference implementation, and why
+
+- **Symmetric, per dimension, max-abs.** `scale_j = max |x_j| / 127` over the kept rows; codes -127..=127; per
+  dimension and symmetric as in E1 (ruling R14). Max-abs never clips a fitted row, so the worst error of a fitted value
+  is half a step. Under cosine rows are unit-normalised before quantising (E1's vectors were unit length), so the
+  scales describe directions, not norms.
+- **Scales fixed at fit time** (R14) and stored in the model (`ModelParts::int8_scales`, format version 2). New rows
+  are quantised with them (`quantise`), not with scales of their own batch, so a placement does not depend on what else
+  arrived with it. Values past a stored scale's range clamp to ±127.
+- **No int8 kernel.** Rows are de-quantised a block at a time into the `f32` scratch that `gather` already fills, and
+  the block goes through the same `matrixmultiply` call (`linalg::dequantise`, `Vectors::gather`). The article's
+  speed-ups come from int8 arithmetic; here int8 is for memory only, and the code path after the gather is the `f32`
+  one. Rows read one at a time (centroid sums, distance refinement, representatives) are de-quantised into a small
+  per-task buffer.
+- **Excluded rows** are stored as code -128, which reads as NaN, so the guards exclude them on the copy exactly as the
+  `f32` copy's NaN rows; the input report keeps the original reasons.
+
+### Parameters
+
+`Reduction::Int8` (no parameter). `PlanLimits::int8` (default on) lets the planner choose it. `quantise(v, scales, c)`
+quantises with given scales; `MapModel::int8_scales()` returns a model's.

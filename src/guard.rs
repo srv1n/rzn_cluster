@@ -1,7 +1,7 @@
 //! Input guards (spec 2.11): bad rows are excluded and reported, exact duplicates are collapsed onto one
 //! row with a weight. Nothing here fails a run.
 
-use crate::data::Metric;
+use crate::data::{Metric, Store};
 use crate::error::{Result, try_vec};
 use rayon::prelude::*;
 
@@ -110,8 +110,9 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-/// Runs every guard in one parallel pass plus a sort for duplicates. `n` fits in `u32`.
-pub(crate) fn run(data: &[f32], n: usize, dim: usize, metric: Metric) -> Result<Guarded> {
+/// Runs every guard in one parallel pass plus a sort for duplicates. `n` fits in `u32`. An int8 store is
+/// judged on its de-quantised values (a missing code reads as NaN, so such a row is `NonFinite`).
+pub(crate) fn run(store: Store, n: usize, dim: usize, metric: Metric) -> Result<Guarded> {
     let _span = tracing::info_span!("guard", n, dim).entered();
     let start = std::time::Instant::now();
     let mut norms = try_vec(n, 0f32)?;
@@ -124,9 +125,10 @@ pub(crate) fn run(data: &[f32], n: usize, dim: usize, metric: Metric) -> Result<
         .zip(hashes.par_chunks_mut(CHUNK))
         .enumerate()
         .for_each(|(c, ((nm, fl), hs))| {
+            let mut buf = Vec::new();
             for (r, ((nm, fl), hs)) in nm.iter_mut().zip(fl.iter_mut()).zip(hs.iter_mut()).enumerate() {
                 let i = c * CHUNK + r;
-                let row = &data[i * dim..(i + 1) * dim];
+                let row = store.row(i, dim, &mut buf);
                 let mut finite = true;
                 let mut sq = 0f64;
                 let (mut lo, mut hi, mut mag) = (f32::INFINITY, f32::NEG_INFINITY, 0f32);
@@ -190,15 +192,16 @@ pub(crate) fn run(data: &[f32], n: usize, dim: usize, metric: Metric) -> Result<
     let mut keyed: Vec<(u64, u32)> = (0..n).filter(|&i| !excluded[i]).map(|i| (hashes[i], i as u32)).collect();
     drop(hashes);
     keyed.par_sort_unstable();
-    let row = |i: u32| &data[i as usize * dim..(i as usize + 1) * dim];
     let groups: Vec<&[(u64, u32)]> = keyed.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1).collect();
     let mut dups: Vec<(u32, u32)> = groups
         .par_iter()
         .flat_map_iter(|g| {
             let mut reps: Vec<u32> = Vec::new();
             let mut out = Vec::new();
+            let (mut ba, mut bb) = (Vec::new(), Vec::new());
             for &(_, r) in g.iter() {
-                match reps.iter().find(|&&p| same_bits(row(p), row(r))) {
+                let rr = store.row(r as usize, dim, &mut bb);
+                match reps.iter().find(|&&p| same_bits(store.row(p as usize, dim, &mut ba), rr)) {
                     Some(&p) => out.push((r, p)),
                     None => reps.push(r),
                 }

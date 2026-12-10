@@ -37,7 +37,7 @@ assert!(xy.is_some());
 Vectors (guards: NaN, zero rows, duplicates)
    |  plan(n, d, machine, budget)      what fits: reduction, kNN method, rows to fit, HDBSCAN path
    v
-reduce (Matryoshka truncation) -> knn_graph -> layout (2-D map) + layout (5-D clustering space)
+reduce (int8, Matryoshka)     -> knn_graph -> layout (2-D map) + layout (5-D clustering space)
                                                  |                         |
                                                  |                      hdbscan -> labels, strength
                                                  v                         v

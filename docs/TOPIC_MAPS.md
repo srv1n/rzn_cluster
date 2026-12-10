@@ -12,8 +12,9 @@ indexing documents day by day, or a one-off analysis.
    exact duplicates are collapsed with a weight. Nothing here fails the run; a wrong buffer length is `Error::Shape`.
 2. **Plan** (`plan`): from n, d, the machine's RAM and cores and your time budget, decides the reduction, the kNN
    method, how many rows to fit and the HDBSCAN path. Every decision is a note in the report.
-3. **Reduce** (`reduce`): Matryoshka truncation, only when the plan needs it and you declared the model's sizes in
-   `Hints::matryoshka_dims`.
+3. **Reduce** (`reduce`): only when the plan needs it. First the int8 working copy (a quarter of the memory, inside
+   the seed floor in eval E1), then Matryoshka truncation to a size you declared in `Hints::matryoshka_dims`, not
+   below 512 (ruling R9; see `docs/SCALE.md`).
 4. **kNN graph** (`knn_graph`): exact up to 30,000 rows, partitioned above.
 5. **Layout** (`layout`): a 2-D map for display, and a 5-D layout of the same graph as the space HDBSCAN runs in.
 6. **HDBSCAN** (`hdbscan`): clusters, membership strength and persistence. Rows in no cluster are `Label::Noise`.
@@ -40,11 +41,14 @@ is no tree; the call still succeeds.
 - **Per row:** label (cluster id, noise or excluded), strength, map coordinates. These are the engine's data, stored in
   whatever format it uses.
 - **The model:** `tm.model.into_parts()` gives plain arrays (`ModelParts`) to store; `MapModel::from_parts` checks
-  every length and range when you load it back. It holds the reduction, the cells, the fitted rows' coordinates,
-  labels, strengths and the topic tree parents.
+  every length and range when you load it back. It holds the reduction (with the int8 scales fixed at fit time,
+  when the reduction is int8), the cells, the fitted rows' coordinates, labels, strengths and the topic tree parents.
+  `ModelParts::version` is the format (`MODEL_FORMAT_VERSION`, 2); models stored as version 1 still load.
 - **Not the model's vectors:** `place` takes the fitted working vectors back from you (`fitted: &Vectors`). With no
   reduction and no sampling they are the input itself; otherwise they are the rows marked `Origin::Fitted`, in row
-  order, truncated with the plan's reduction. Truncation is a prefix, so the stored full vectors are enough.
+  order, truncated with the plan's reduction. Truncation is a prefix, so the stored full vectors are enough; for an
+  int8 model rebuild them with `quantise(&fitted_rows, model.int8_scales().unwrap(), &control)`, which gives the
+  fit's codes byte for byte.
 - **The seed.** The same input, parameters and seed give the same bytes at any thread count, so a rebuild is
   reproducible.
 
