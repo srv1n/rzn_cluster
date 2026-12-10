@@ -3,7 +3,7 @@
 //! The v1 rewrite is specified in `docs/SPEC-v1-fable.md` and lands story by story. Available so far:
 //! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, and the steps:
 //! [`kmeans`], [`knn_graph`], [`reduce`] (Matryoshka truncation), exact [`hdbscan`], [`segment`], [`compare`],
-//! [`keywords`].
+//! [`keywords`], [`layout`].
 
 // Parts of the foundation that the next stories (k-means, kNN) call are not used yet.
 #![allow(dead_code)]
@@ -17,6 +17,7 @@ mod hdbscan;
 mod keywords;
 mod kmeans;
 mod knn;
+mod layout;
 mod linalg;
 mod reduce;
 mod rng;
@@ -33,3 +34,4 @@ pub use kmeans::{KMeansFit, KMeansParams, kmeans};
 pub use knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
 pub use reduce::{Reduced, Reduction, reduce};
 pub use segment::{SegmentParams, segment};
+pub use layout::{Layout, LayoutParams, Optimizer, layout};

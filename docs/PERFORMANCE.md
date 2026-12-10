@@ -215,3 +215,77 @@ unequal size and spread.
 The machine was nowhere near quiet, so 578 s is an upper bound. The target class of spec 5.1 is "under a
 few minutes"; it has to be re-timed on a quiet machine before it can be judged (S14). Under 6 GB: the
 input is 3.1 GB, the graph 0.12 GB.
+
+## S5: layout
+
+M1 Pro, 10 Dec 2026, 8 threads, commit `d1b6f34` (branch `clu-s5`), rustc 1.100.0, release profile.
+**The machine was heavily loaded by other projects throughout: 1-minute load average 80 to 160 on 8
+cores** (noted per run below). All times are therefore inflated and noisy; S14 re-measures on a quiet
+machine. The 100k runs used the same code with one extra `powf` per attraction (removed before the 1M
+runs).
+
+Command (built with `cargo test --release --test layout --no-run`, run outside the cargo lock):
+
+```
+LAYOUT_N=<n> LAYOUT_D=<d> [LAYOUT_CENTRE=<c>] LAYOUT_RUNS=<optimiser:epochs,...> LAYOUT_SAMPLE=<s> \
+  target/release/.../layout-<hash> --ignored --nocapture timing
+```
+
+Data: synthetic embedding-like rows, cosine, 2,000 Gaussian topics of unequal size and spread (0.4 to 1.0
+per value) around centres with values of spread `LAYOUT_CENTRE` (default 1: well separated; 0.5:
+overlapping). kNN graph: `knn_graph` defaults (k = 15, partitioned above 30,000 rows). Layout: defaults
+(2-D, `min_dist` 0.1, seed 1). Stage times from the progress callback. Quality on `LAYOUT_SAMPLE` evenly
+spaced rows: trustworthiness at 15 against exact input-space ranks over all rows, and leave-one-out 15-NN
+topic accuracy on the map.
+
+### Timing at 100,000 and 1,000,000 by 768 (separated topics)
+
+| n by d | Load | kNN graph (with guards) | Optimiser, epochs | Fuzzy graph | PCA start | Epochs (per epoch) | Layout total | Sampled trust / 15-NN acc |
+|---|---|---|---|---|---|---|---|---|
+| 100k by 768 | 115 to 160 | 8.1 s | Sgd, 200 | 0.2 s | 1.3 s | 19.7 s (0.098 s) | **21.2 s** | 0.9899 / 0.952 (500 rows) |
+| 100k by 768 | 115 to 160 | | Adam, 200 | 0.2 s | 1.7 s | 21.5 s (0.108 s) | 23.4 s | 0.9874 / 0.950 |
+| 1M by 768 | 130 to 145 | 231.2 s | Sgd, 200 | 3.4 s | 15.8 s | 240.4 s (1.20 s) | **259.7 s** | 0.9994 / 1.000 (300 rows) |
+| 1M by 768 | 130 | | Adam, 200 | 2.5 s | 13.7 s | 224.8 s (1.12 s) | 241.1 s | 0.9993 / 1.000 |
+| 1M by 768 | 120 to 130 | | Sgd, 500 | 3.0 s | 13.8 s | 458.2 s (0.92 s) | 475.1 s | 0.9993 / 1.000 |
+
+Spec 5.2's interim rule (at 1M no layout stage longer than the kNN step on the same machine): the fuzzy
+graph (3.4 s) and the PCA start (15.8 s) pass; **the optimisation at the default 200 epochs took 240 s
+against 231 s for the kNN step, 4% over (the whole layout call 260 s, 12% over)**, measured minutes apart
+under load 130 to 145. Not met as measured; to be re-measured quietly in S14 before anything is changed.
+Memory: the fuzzy graph keeps 8 bytes per edge (column and weight; the sampling schedule is computed from
+the epoch, not stored) plus two copies of the map (and two Adam moment arrays with Adam).
+
+### Question 9.3: plain steps or Adam, and is 200 epochs enough at 1M?
+
+The separated set above is too easy to tell the optimisers apart (trustworthiness 0.999, accuracy 1.0 for
+every run), so the comparison uses 1,000,000 by 64 overlapping topics (`LAYOUT_CENTRE=0.5`, kNN 23.9 s;
+the optimiser's cost does not depend on d), 500 sampled rows, load 80 to 160:
+
+| Optimiser, epochs | Epochs time (per epoch) | Sampled trustworthiness | 15-NN topic accuracy (± 0.02) |
+|---|---|---|---|
+| Sgd, 200 (default) | 165.9 s (0.83 s) | 0.9196 | 0.674 |
+| Adam, 200 | 175.3 s (0.88 s) | 0.9261 | 0.668 |
+| Sgd, 500 | 521.5 s (1.04 s) | **0.9328** | 0.664 |
+| Adam, 500 | 519.9 s (1.04 s) | 0.9294 | 0.660 |
+
+On the fixtures (medians over seeds 0 to 4, 500 epochs; `cargo test --release --test layout`):
+
+| Data | Sgd trust / acc | Adam trust / acc | `umap-learn` trust / acc |
+|---|---|---|---|
+| digits | 0.9874 / 0.9878 | 0.9865 / 0.9866 | 0.9872 / 0.9872 |
+| cosine (synthetic) | 0.9658 / 1.0000 | 0.9661 / 1.0000 | 0.9657 / 1.0000 |
+| breast cancer | 0.9259 / 0.9561 | 0.9286 / 0.9543 | 0.9200 / 0.9578 |
+
+Answer:
+
+- **Plain steps are enough.** Summing each epoch's clipped gradients and applying them once is stable at
+  every size tried (no divergence, every 6.2 bar passed), and it matches or beats `umap-learn` on the
+  fixtures. `uwot` recommends Adam in batch mode for stability; here it is not needed.
+- **Adam is not a clear win.** It converges faster (+0.0065 trustworthiness at 200 epochs on 1M overlapping
+  topics, +0.003 on breast cancer) but ends lower with more epochs (-0.003 at 500 epochs on 1M) and is lower
+  on digits and on the 100k set; topic accuracy is the same within sampling noise everywhere. Same cost per
+  epoch. Default: `Optimizer::Sgd`; Adam stays available.
+- **200 epochs at 1M are not converged** on trustworthiness: 500 plain epochs give +0.013 (0.9196 to 0.9328)
+  for 2.5 times the time, with no change in topic accuracy. The default stays `umap-learn`'s (200 above
+  10,000 nodes) because the time already reaches the kNN step's; whether the extra 0.013 is worth it is a
+  question for the evals on the owner's data (E1/E3), not settled here.

@@ -111,3 +111,56 @@ Result: on held-out episodes the method beats equal-length splitting on both met
   the uncollapsed rows and is a decision for the owner or S7.
 - Determinism: Prim's next node is the smallest (distance, id); the parallel scan reduces by that key, and
   edges are sorted by (distance, a, b), so the result is the same at any thread count (tested at 1 and 8).
+
+## S5: layout (`src/layout/`, spec 2.5)
+
+UMAP (McInnes, Healy and Melville 2018) in four parts; reference `umap-learn` 0.6.0 (its default
+`compatibility_layout` path), fixtures from `tests/reference/layout/make_layout_fixtures.py`.
+
+| Part | File | Same as `umap-learn` | Different, and why |
+|---|---|---|---|
+| Fuzzy graph | `fuzzy.rs` | `smooth_knn_dist` (binary search to `log2` of the neighbour count, 64 steps, tolerance 1e-5, `sigma` floor 1e-3 of the mean distance, `local_connectivity` 1) and `compute_membership_strengths`; symmetrised with `w + wᵀ − w∘wᵀ` in `f32`. | A `KnnGraph` does not list the point itself; `umap-learn` does. So the crate's `k = 15` is `umap-learn`'s `n_neighbors = 16`, and the target is `log2(k + 1)`. Means include the point at distance 0, as there. |
+| Curve | `curve.rs` | Same target (300 points on `[0, 3 spread]`), least squares from (1, 1). | Levenberg-Marquardt with the exact Jacobian instead of scipy's `curve_fit`; about 40 lines, no dependency. |
+| Start | `init.rs` | Scaled as a PCA start there: largest coordinate 10, Gaussian noise 1e-4, each axis mapped to [0, 10]. | Top components by randomised subspace iteration (Halko, Martinsson and Tropp 2011; 8 extra vectors, 4 iterations) on the block kernel; not the spectral start (spec 2.5 table). Components beyond the input's rank or dimension start as noise. |
+| Optimiser | `optimize.rs` | Attraction and repulsion gradients, clip at 4, 5 negative samples per sampled edge, edges below `max / epochs` never sampled, linear step decay, 500 epochs up to 10,000 nodes and 200 above. | One epoch at a time: each point reads the previous epoch's positions and writes only its own (`uwot`'s `batch = TRUE`); an undirected edge pulls each end once per sample (both directions are in the graph), where `umap-learn` moves both ends for each direction. The sampling schedule is a function of the epoch (`floor((n + 1) w / max) > floor(n w / max)`), not a stored counter, so an edge costs 8 bytes. Random numbers come from the stream for (seed, stage, point, epoch). Same bytes at 1 and 8 threads. |
+
+**Optimiser (open question 9.3).** Both plain steps (`Optimizer::Sgd`, `umap-learn`'s gradients, clip and
+linear decay) and Adam (`Optimizer::Adam`, `umap-learn` 0.6's constants, step schedule and soft-clipped
+repulsion) are implemented; plain steps are the default. Plain steps are stable under the per-epoch scheme
+and pass every bar; Adam is neither clearly better nor clearly worse (better trustworthiness at 200 epochs
+on 1M overlapping topics and on breast cancer, worse on digits, at 100k and at 500 epochs on 1M), at the
+same cost per epoch. 200 epochs at 1M are not converged: 500 plain epochs raise sampled trustworthiness
+by 0.013. Numbers in `docs/PERFORMANCE.md`, section S5.
+
+**Weights of collapsed duplicates are not used by the layout.** The map shows distinct points. The fuzzy
+graph is a per-point local metric and a copy of a point adds no distance to it; pulling a node's neighbours
+harder because it stands for many rows would drag them into it, so a topic of reposts would shrink to a dot.
+Weights count where mass matters (k-means, HDBSCAN core distances and cluster sizes). The PCA start is
+unweighted for the same reason. Collapsed rows take their representative's coordinates; excluded rows get
+NaN (ruling R5).
+
+**For later stories (crate-internal).** `fuzzy::bandwidth(dists, k, global_mean)` and `fuzzy::membership`
+give a new row's weights from its k distances (S12, `place`); `curve::fit(min_dist, spread)` the curve;
+`optimize::run(Problem { head, tail: Some(fitted), graph, max_weight, keys, dim }, ...)` runs epochs with
+the reference points fixed, negatives drawn from them, and each moving point's random stream keyed by
+`keys` (a hash of the row's bytes for `place`).
+
+**Bars (spec 6.2)**, `cargo test --release` (`tests/layout.rs`, `src/layout/tests.rs`):
+
+| Bar | Result |
+|---|---|
+| Fuzzy graph within 1e-4 of `fuzzy_simplicial_set` on the same kNN | digits (36,614 edges) and cosine (95,286 edges): identical edge sets, every weight bit-identical (difference 0). |
+| Curve within 1e-3 of `find_ab_params` | 36 pairs (`min_dist` 0 to 0.99 `spread`, `spread` 0.5 to 3): worst difference 3.2e-6 in `a`, 4.6e-6 in `b`. |
+| Trustworthiness at 15 and 15-NN accuracy on the 2-D map at least `umap-learn`'s minus 0.02 (medians over seeds 0 to 4; each seed at least `umap-learn`'s worst minus 0.02) | See the table below. |
+
+| Data (rows by dims, metric) | Trustworthiness, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) | 15-NN accuracy, ours (Sgd / Adam) | `umap-learn` (spectral; PCA start) |
+|---|---|---|---|---|
+| digits (1,797 by 64, Euclidean) | 0.9874 / 0.9865 | 0.9872; 0.9873 | 0.9878 / 0.9866 | 0.9872; 0.9878 |
+| cosine (4,000 by 128, cosine, 12 directions) | 0.9658 / 0.9661 | 0.9657; 0.9656 | 1.0000 / 1.0000 | 1.0000; 1.0000 |
+| breast cancer (569 by 30, standardised, Euclidean) | 0.9259 / 0.9286 | 0.9200; 0.9221 | 0.9561 / 0.9543 | 0.9578; 0.9578 |
+
+20 Newsgroups needs a sentence-embedding model; neither the model nor the data set is cached on this
+machine (no network download was made), so the second public data set is scikit-learn's bundled breast
+cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
+`sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
+15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
