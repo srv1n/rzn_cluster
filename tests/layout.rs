@@ -249,6 +249,19 @@ fn layout_bar_cosine_adam() {
     layout_bar("cosine", &x, d, &y, Metric::Cosine, &LayoutParams { optimizer: Optimizer::Adam, ..Default::default() });
 }
 
+#[test]
+fn layout_bar_cancer_adam() {
+    let (x, d, y) = cancer();
+    layout_bar(
+        "cancer",
+        &x,
+        d,
+        &y,
+        Metric::Euclidean,
+        &LayoutParams { optimizer: Optimizer::Adam, ..Default::default() },
+    );
+}
+
 // ---------- determinism ----------
 
 fn bits(l: &Layout) -> Vec<u32> {
