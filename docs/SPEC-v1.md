@@ -223,3 +223,13 @@ its own commit. The central gate runs once per wave, not per agent.
 
 1. Ruled 10 Dec: HDBSCAN is in v1. Alammar's input is curated papers; ours is Reddit and transcripts, with real noise.
 2. Publish to crates.io when it is done, or keep it as a git dependency until the engine has used it?
+
+## 12. Rulings, 10 Dec 2026 (Sarav)
+
+- **Platforms:** the server is Linux; the desktop is macOS first, with a little Windows and Linux later.
+- **Speed:** clustering runs rarely, once per index build. Seconds instead of fractions of a second is acceptable;
+  only order-of-magnitude losses matter. The simplest dependency story wins over a 2 to 4 times speed-up.
+- **Matrix multiply:** therefore a pure-Rust crate by default everywhere. Accelerate is only an optional macOS
+  path, picked at compile time, and only if it stays a few lines of FFI.
+- **Spec:** Fable writes the spec independently from `docs/FABLE-BRIEF.md`; this document is the comparison
+  draft.
