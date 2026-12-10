@@ -850,3 +850,48 @@ crate-visible.
 `TopicMapParams` (every field is documented in rustdoc): `knn`, `map`, `cluster_space` (default a 5-D layout with
 `min_dist` 0), `hdbscan`, `level_sizes: [50, 10]`, `representatives`, `place`, `embedder`, `plan`, `machine`,
 `ram_cap`, `budget`, `hints`, `neighbors`. `PlanLimits` holds the planner's thresholds (listed in `docs/SCALE.md`).
+
+## S14: the partitioned kNN search, organised by the cell searched (`src/knn/join.rs`)
+
+The S14 parity run found the partitioned kNN step 2 times slower than `pynndescent` at 100k by 768
+(`docs/PERFORMANCE.md`, S14). A profile of the step showed a third of its time gathering rows, a third in the
+per-search distance recomputation, and the kernel running small, masked blocks. The search was organised by
+home cell: each home cell gathered, for every cell any of its rows probed, that whole cell again, and joined
+it with the few of its rows that probed it (tens of rows against hundreds), then recomputed the found
+distances after every such join. Same algorithm (spec 2.4 with S3's per-row probe lists), now organised by
+the cell searched:
+
+- Each row's `probes` nearest other cells are found first (one kernel pass of the rows against the
+  centroids), then inverted: per cell, the rows that probe it, ascending.
+- Each cell is gathered once and joined in one pass with every row that searches it (its own rows and the
+  rows probing it), in blocks of 1,024 rows; a row's list from each cell is merged into its list by
+  (distance, id). That order is total, so the merged lists do not depend on the order cells finish in.
+  Cells run in parallel in batches of at most 2^18 (row, cell) pairs, which bounds the results held
+  before the merge.
+- Lists are ranked by the kernel's distances throughout; each final list's distances are recomputed once
+  from the row differences (`polish`, eight-lane sums, the same formula as the refinement pass) and
+  re-sorted. Before, they were recomputed after every join, with a sequential sum.
+- The refinement pass visits rows cell by cell (rows that share neighbours one after another, so their
+  rows are read close together in time) and puts the lists back in node order; each row still reads only
+  the previous lists, so the result is unchanged by the order.
+
+Sampled recall on the S14 set at 100k is 0.9902 before and after (0.9994 at 1M after), and every
+bar of `cargo test --release` passes; the bytes still do not depend on the thread count (`tests/audit.rs`).
+Scratch per thread: one gathered cell (at most four times the mean cell size), one gathered block of
+1,024 rows and one output block, as spec 5.3 assumed.
+
+## S14: other changes from the parity run
+
+- **Exact HDBSCAN threshold 5,000 (was 30,000).** `HdbscanParams::exact_below` and
+  `PlanLimits::hdbscan_exact_below` default to 5,000. On S6's 5-D blobs the exact path (O(n²) Prim) took
+  1.8 times the hdbscan library at 5,000 points, 5 times at 10,000 and 18 to 22 times at 20,000 to 30,000.
+  The graph path took 0.7 to 1.4 times the library at those sizes and found the same 37 clusters
+  (`docs/PERFORMANCE.md`, S14). This supersedes the 30,000 given for rule 7 and `exact_below` above. The
+  kNN step's own `exact_below` (rule 1, 30,000) is unchanged.
+- **Planner constants.** Rule 2 uses 600 bytes per fitted row, measured. Rule 8's time estimate counts
+  the kNN step's kernel work (centroid training, assignment, the joins) at `kernel_efficiency` (0.7) of
+  the calibrated rate, plus the refinement pass, the layouts' fuzzy graph and start, the layout epochs and
+  HDBSCAN. Each term uses a constant measured at 1M (`docs/PERFORMANCE.md`, S14).
+- **Layout start.** The subspace iteration's transpose runs in 32 by 32 tiles. The 1M profile had the plain
+  loop, which writes with a stride of the block length, as most of the start's time. The values are
+  unchanged.

@@ -31,13 +31,19 @@ fn centred(v: &Vectors, ids: &[u32], mean: &[f32], out: &mut Vec<f32>) {
     }
 }
 
-/// Row-major transpose of an `r` by `c` matrix.
+/// Row-major transpose of an `r` by `c` matrix, in 32 by 32 tiles (S14: the plain double loop, writing
+/// with a stride of `r`, was most of the start's time at 1M rows).
 fn transpose(a: &[f32], r: usize, c: usize, out: &mut Vec<f32>) {
+    const TILE: usize = 32;
     out.clear();
     out.resize(r * c, 0.0);
-    for i in 0..r {
-        for j in 0..c {
-            out[j * r + i] = a[i * c + j];
+    for i0 in (0..r).step_by(TILE) {
+        for j0 in (0..c).step_by(TILE) {
+            for i in i0..(i0 + TILE).min(r) {
+                for j in j0..(j0 + TILE).min(c) {
+                    out[j * r + i] = a[i * c + j];
+                }
+            }
         }
     }
 }
