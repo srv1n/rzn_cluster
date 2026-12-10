@@ -1,6 +1,8 @@
-# rzn_cluster v1 rewrite spec (independent draft)
+# rzn_cluster v1 rewrite spec (final, after round 2)
 
-Date: 10 Dec 2026. Written from `docs/FABLE-BRIEF.md`, the code and the other docs. `docs/SPEC-v1.md` was not read.
+Date: 10 Dec 2026. Round 1 was written from `docs/FABLE-BRIEF.md`, the code and the other docs, without reading
+`docs/SPEC-v1.md`. Round 2 read `docs/SPEC-v1.md`, the coordinator's findings and the owner's rulings and questions;
+section 10 lists what changed and what was refuted.
 
 How to read the numbers:
 
@@ -8,7 +10,8 @@ How to read the numbers:
   `probe/gemm`. The brief names a 10-core laptop; no 10-core or x86 measurement exists yet.
 - **computed** = exact arithmetic from sizes. Not a timing.
 - **derived** = a computed operation count divided by a measured rate. A lower bound on a step, not a measurement of it.
-- **published** = from the named paper or library documentation.
+- **published** = from the named paper or library documentation. Web sources were read on 10 Dec 2026 and are listed in
+  section 11.
 
 File and line references are to this repository at commit `41fd4d6`. References into dependency source are to the
 versions in `Cargo.lock`, under `~/.cargo/registry/src/*/`.
@@ -21,12 +24,16 @@ versions in `Cargo.lock`, under `~/.cargo/registry/src/*/`.
 | Dependencies | Three: `matrixmultiply` (single-threaded kernel), `rayon`, `tracing`. About a dozen crates in total, against 153 today. No system libraries, no `build.rs`, no feature flags. |
 | Matrix multiply | The kernel is always called single-threaded on one block; all parallelism is the crate's own Rayon loop over blocks. `matrixmultiply` is first choice, `gemm` is the fallback, decided by one measurement in story S1. |
 | Apple Accelerate | Not in v1. The gain is inside the owner's "2 to 4 times" tolerance and Accelerate does not fit the block-parallel design. One function is the seam if this is revisited. |
+| Input guards | Bad rows are excluded and reported, never fatal: non-finite, zero norm, constant. Exact duplicates are collapsed onto one row with a weight. Near duplicates are collapsed the same way once an eval sets the threshold. Only a buffer whose length is not a multiple of `dim` is an error. |
+| Scale | Full precision when it fits. Otherwise reduce the dimension first (Matryoshka truncation if the model supports it, else PCA) in one sequential pass, so a memory-mapped input works. Fit on a sample and place the rest only when that is still not enough. No quantisation in v1. |
+| Planner | A pure function from (n, d, RAM, cores, kernel rate, time budget) to a plan with reasons. Memory rules are arithmetic; quality thresholds come from evals E1 to E5, which this spec defines. |
 | kNN graph | Exact for small n. For large n: partition with k-means, then exact search inside nearby cells. Replaces `hnsw_rs`. A caller may also supply its own graph. |
 | Layout | UMAP written in the crate: PCA start, per-point updates applied once per epoch so the result does not depend on thread count. Replaces `annembed`. |
 | Clustering | HDBSCAN written in the crate, run on a low-dimensional layout. Exact for small n; over a kNN graph for large n. Replaces `petal-clustering`. K-means kept and rewritten. GMM dropped. |
 | Tree | Ward agglomeration of cluster centroids, cut at the requested counts, so levels are nested by construction. |
-| Describe | Representatives by closeness to the centroid with a diversity penalty. Keywords by class TF-IDF over term ids. |
+| Describe | Representatives by closeness to the centroid with a diversity penalty, plus optional random members. Keywords by class TF-IDF over term ids. |
 | Segments | TextTiling depth scores over passage embeddings. |
+| Placing new items | `place`: neighbours among the fitted rows, weighted start, a few epochs with fitted rows fixed; cluster by neighbour vote with a noise rule; category from the tree. A placement is a pure function of (model, vector, seed), so daily batches can arrive in any order. Drift measures say when to rebuild. |
 | Stability | Adjusted Rand index plus per-cluster best Jaccard match. |
 | Control | Every long function takes one `Control`: seed, cancel flag, progress callback. Same seed gives the same bytes at any thread count on one machine. |
 
@@ -137,6 +144,10 @@ One crate; each file under 1,000 lines.
 | `describe.rs` | Representatives and keywords. |
 | `segment.rs` | Topic segments. |
 | `compare.rs` | Stability of two runs. |
+| `guard.rs` | Input guards and the `InputReport`. |
+| `reduce.rs` | Truncation and PCA into an owned working copy. |
+| `place.rs` | `MapModel`, `place`, drift measures. |
+| `plan.rs` | The planner. |
 | `topic_map.rs` | The one-call pipeline. |
 
 ### 2.2 Matrix-multiply kernel (`linalg.rs`)
@@ -170,7 +181,8 @@ Why, measured on the M1 Pro with `probe/gemm` (100k by 768 against 1,000, `f32`)
 the result bits to the thread count, cannot be cancelled mid-call, and makes the 4-thread cap matter.
 
 **Not yet measured:** the rate of 8 single-threaded kernels running side by side, and anything on x86. Story S1 measures
-both and fixes the kernel choice (section 4.2).
+both and fixes the kernel choice (section 4.2). One 6-thread `gemm` run measured below the 4-thread run on a machine
+that was not idle, so S1 measures on a quiet machine.
 
 ### 2.3 K-means (`kmeans.rs`)
 
@@ -209,8 +221,12 @@ a `&KnnGraph`. A caller that already has neighbours (the search engine has its o
   k-means, but its inner loop is scattered single dot products (the hand-loop speed class above), and making its
   parallel updates deterministic is fiddly. The partitioned join reuses two parts the crate needs anyway.
 
+**Published precedent:** cuML's UMAP uses brute-force kNN up to 50,000 rows, and for data larger than device memory
+partitions it into clusters for the kNN step ("higher values reduce memory usage at the cost of accuracy"). It also
+states that NN-Descent "produces non-deterministic KNN graphs" (cuML UMAP documentation).
+
 **Fallback if the recall bar (6.2) is not met with `probes` up to 16:** add one NN-Descent refinement pass (compare each
-point with its neighbours' neighbours). This is an open question (9.3), not part of the base design.
+point with its neighbours' neighbours). This is an open question (9.1), not part of the base design.
 
 ### 2.5 Layout (`layout.rs`)
 
@@ -238,7 +254,7 @@ Reasons and alternatives:
 | Written here | Keep `annembed` | Unseeded, exits the process (1.1, 1.2), needs LAPACK, brings most of the dependency tree. |
 
 Whether plain gradient steps are enough in the per-epoch scheme, or whether it needs Adam as `uwot` recommends for batch
-mode, is open (9.5).
+mode, is open (9.3).
 
 ### 2.6 HDBSCAN (`hdbscan/`)
 
@@ -251,7 +267,7 @@ other points, is the caller's choice.
 
 - **Simpler alternative it beat:** cluster the 2-D map (one layout, clusters always look contiguous on the map). A 2-D
   layout with `min_dist = 0.1` tears and merges groups to fit the page. Which is better on the owner's data is not
-  measured: open question 9.4, settled in story S6.
+  measured: open question 9.2, settled in story S7.
 - **Not chosen:** HDBSCAN on the raw 768-d vectors, as the current crate does. Density from distances is weak at that
   dimension, and no exact method reaches 5M there.
 
@@ -283,6 +299,23 @@ other points, is the caller's choice.
   than every kNN edge.
 - Keep `petal-clustering`: panics, dead parameters, a ball tree on a non-metric (1.1, 1.3), `ndarray` in the API.
 
+**Weights.** Each row carries a weight: 1, or the number of rows collapsed onto it by the duplicate guard (2.11). Core
+distance counts neighbours by weight, and cluster sizes in the condensed tree are sums of weights. This gives the result
+exact HDBSCAN would give on the uncollapsed rows, without k identical rows filling every neighbour list.
+
+**Is the k-d tree route the safer bet at 5M in 5-D?** (the coordinator's question)
+
+- On exactness, yes. Dual-tree Boruvka returns the true spanning tree; `fast_hdbscan` states it has "specific
+  optimizations for data that is Euclidean and low dimensional". A spanning tree built from kNN edges only is not
+  guaranteed to equal it: a sparse bridge between two dense regions can be missing from every neighbour list, which
+  changes the top of the hierarchy and can change what excess-of-mass selects.
+- On code and schedule, no: it is the largest single piece, it reuses nothing, and it has its own parallel-determinism
+  work.
+- The question matters less after the owner's ruling on placing new items. The planner fits on at most `fit_cap` rows
+  and places the rest (2.14), so HDBSCAN need not run at 5M at all.
+- **Decision:** keep Kruskal over kNN edges. The graph-path bar (6.2) is the gate. If it fails with the layout kNN at up
+  to 4 times `min_samples` neighbours, build the k-d tree Boruvka in S7 instead of loosening the bar.
+
 **Dropped parameters:** `epsilon`, `alpha`, `boruvka`. None has an effect today by default (1.3).
 
 ### 2.7 Topic tree and categories (`tree.rs`)
@@ -298,7 +331,7 @@ other points, is the caller's choice.
 - K-means with k = 10 on the centroids: a second independent run for the middle level would not nest inside it.
 - HDBSCAN's own condensed tree: free, but ragged, carries noise at every level and cannot give "about 10" on request.
 
-Ward against average linkage is open (9.7). m is hundreds in the brief; the m² matrix is 400 MB at m = 10,000
+Ward against average linkage is open (9.5). m is hundreds in the brief; the m² matrix is 400 MB at m = 10,000
 (computed), and the function returns an error above a stated limit instead of allocating more.
 
 ### 2.8 Representatives and keywords (`describe.rs`)
@@ -308,6 +341,8 @@ times the highest similarity to an item already picked" (maximal marginal releva
 
 - **Simpler alternative it beat:** the items nearest the centroid. On Reddit data these are often near-identical posts,
   which gives a naming model one example repeated.
+- `random` further members can be requested per cluster, drawn with the seed. The other draft uses them for intruder
+  checks on cluster names; it is three lines here.
 
 **Keywords.** Class TF-IDF (Grootendorst 2022): weight of term t in cluster c = (count of t in c, divided by the total
 count in c) × ln(1 + A / count of t overall), with A the average token count per cluster. Noise is not a class.
@@ -336,7 +371,7 @@ O(n·d) per transcript, one pass, and it does not need the number of segments.
 (one off-topic sentence in a transcript splits a segment).
 **Not chosen:** optimal segmentation by dynamic programming (as in Alemi and Ginsparg 2015) and change-point methods:
 both need a segment count or a penalty to be tuned per corpus. Whether TextTiling is good enough on podcasts is open
-(9.9).
+(9.7).
 
 ### 2.10 Stability of two runs (`compare.rs`)
 
@@ -350,34 +385,249 @@ The two label lists must be aligned by the caller. **Simpler alternative it beat
 and cannot say which topics moved. **Not chosen:** optimal one-to-one matching (Hungarian algorithm): more code, and
 splits and merges are better reported as they are.
 
-### 2.11 What is dropped
+### 2.11 Input guards (`guard.rs`)
+
+Owner's ruling: bad vectors are excluded and reported; they do not fail the run. One parallel pass over the input before
+anything else.
+
+| Reason | Test | Applies to | Treatment |
+|---|---|---|---|
+| `NonFinite` | Any NaN or infinity in the row. | Always | Excluded. |
+| `ZeroNorm` | Norm at most `f32::EPSILON` times the median row norm. Covers all-zero and near-zero rows without a hand-picked constant. | `Metric::Cosine` | Excluded. |
+| `Constant` | Largest minus smallest component at most `f32::EPSILON` times the largest magnitude (all ones, all equal). The signature of a failed embedding call. | `Metric::Cosine`, dim at least 2 | Excluded. |
+| `ExactDuplicate` | Bytes equal to an earlier kept row (hash, then compare). | Always | Collapsed onto the first occurrence, which gains weight 1. |
+| `NearDuplicate` | Distance to an earlier kept row at most `dup_eps`, read off the kNN graph. | When `dup_eps > 0` | Collapsed the same way, then neighbour lists that lost entries are searched again against kept rows only. |
+
+`ZeroNorm` and `Constant` are not applied to Euclidean input, because the origin and the diagonal are ordinary points
+there (a 2-D layout passed to HDBSCAN, for example).
+
+**Why duplicates are collapsed with weights, not kept and not dropped.**
+
+- Kept as they are, more than k identical rows fill each other's neighbour lists. `umap-learn` documents this for its
+  own `unique` option: "If you have more duplicates than you have `n_neighbors` you can have the identical data points
+  lying in different regions of your space. It also violates the definition of a metric." In HDBSCAN their core
+  distance is 0 and they form a clique cut off from everything else in a kNN graph.
+- Dropped, a real topic made of reposts would lose its mass and could fall under `min_cluster_size`.
+- Collapsed with a weight, one row stands for the group in the graph and the layout, and its weight counts in k-means
+  sums, centroids, HDBSCAN core distances and cluster sizes (2.6). scikit-learn gives the same advice for DBSCAN:
+  compress the data "by removing exact duplicates".
+
+**Near duplicates.** Posts that differ by a few characters are not byte-equal but have the same effect once there are
+more than k of them. The mechanism above handles them; the threshold `dup_eps` has no measured or published value, so it
+ships as 0 (exact duplicates only) until eval E4 sets it. The report still counts neighbours at distance 0 after
+rounding, so the size of the problem is visible from the first run.
+
+**Two cases that are not row exclusions.**
+
+- **Dimension mismatch.** The input is one flat buffer, so a wrong length cannot be attributed to a row. `Vectors::new`
+  returns `Error::Shape`. This is the one data condition that still fails; "exclude and report" has no meaning for it.
+  A model built at one dimension and vectors placed at another is the same kind of error (`ModelMismatch`).
+- **Degenerate input.** Fewer than k + 1 distinct kept rows, or a single distinct point. Step functions return
+  `Error::TooFewPoints`. `topic_map` and `place` do not fail: they return every kept row as `Noise` at coordinates
+  (0, 0), an empty tree, and `report.degenerate` set to the reason.
+
+**What each row gets in every output.**
+
+| Output | Excluded row | Collapsed duplicate |
+|---|---|---|
+| Label | `Label::Excluded` (distinct from `Noise`). | Its representative's label. |
+| Map coordinates | NaN in the raw array; `Layout::get(i)` returns `None`. | Its representative's coordinates. |
+| Strength | 0. | Its representative's strength. |
+| Cluster size, centroid | Not counted. | Counted through the weight. |
+| Representatives | Never chosen. | Never chosen (the representative row may be). |
+| Keywords | Its tokens are not counted. | Its tokens are counted in its cluster. |
+| Segments | Skipped when computing similarities; it stays inside the segment of the previous kept passage and never starts one. | Not collapsed: order matters in a transcript, so the duplicate guard is off in `segment`. |
+| Compare | Dropped from both runs before scoring. | Scored with its label. |
+| `place` | Same rules for new rows. | A new row equal to a fitted row takes that row's coordinates and label. |
+
+**Report shape.**
+
+```rust
+pub struct InputReport {
+    pub rows: u32, pub kept: u32,
+    pub counts: ReasonCounts,                 // one count per Reason
+    pub excluded: Vec<(u32, Reason)>,         // row id, reason; sorted by row
+    pub duplicate_of: Vec<(u32, u32)>,        // row id, representative row id; sorted by row
+    pub degenerate: Option<Degenerate>,
+}
+```
+
+**Simpler alternative it beat:** round 1's strict error on the first bad row. Simpler, but one empty document fails a
+5M build, and the owner has ruled against it.
+
+### 2.12 Reduction for scale (`reduce.rs`)
+
+The owner asked whether algorithms exist for input that does not fit. They do; this section is the survey and the
+decision. Sizes are computed for 5M rows; quality figures are published, and say so where they are for retrieval, not
+for clustering.
+
+| Technique | Published effect on quality | Memory at 5M (computed) | Time | Decision |
+|---|---|---|---|---|
+| **Matryoshka truncation** (keep the first m values, re-normalise) | EmbeddingGemma model card, MTEB Multilingual v2 mean: 768d 61.15, 512d 60.71, 256d 59.68, 128d 58.23. English v2: 69.67, 69.18, 68.37, 66.66. These are task scores, not map quality. | 768: 15.4 GB. 512: 10.2 GB. 256: 5.1 GB. 128: 2.6 GB. | Kernel work falls in proportion to m. One sequential copy pass. | **First choice** when the caller declares the model's supported sizes. |
+| **PCA** to 50 to 256 | Published as practice, without quality numbers for sentence embeddings: the `umap-learn` FAQ gives "high-dimensional embedding (300+) => PCA to reduce to 50 dimensions => UMAP" as a typical pipeline; scikit-learn's k-means guide says PCA first "can alleviate" inflated distances "and speed up the computations"; the openTSNE large-data example runs 1,306,127 rows on 50 principal components. | 64: 1.3 GB. 50: 1.0 GB. | Fit on a sample; project in one sequential pass: 4.9e11 operations for 768 to 64, about 1 to 2 s (derived). | **Second choice**, for models without Matryoshka sizes. |
+| **Scalar quantisation** (`int8`) | Hugging Face "Binary and Scalar Embedding Quantization": about 99.3% of retrieval score retained with rescoring; without rescoring it depends on the model (97% for mxbai-embed-large, 94.68% for e5-base-v2, 90.79% for all-MiniLM-L6-v2). Retrieval only. | 768: 3.8 GB (4 times smaller). | 3.0 to 4.8 times faster exact search in that article. | **Not in v1.** Needs a second kernel (`matrixmultiply` is float only) and a rescoring pass; reduction already makes the input fit. |
+| **Binary codes with re-ranking** | Same article: 92.53% retained without rescoring, 96.45% with; model-dependent (74.77% for e5-base-v2). | 768 bits: 0.48 GB (32 times smaller). | 15 to 46 times faster search in that article. | **Not in v1.** Same reasons, and the largest quality spread. |
+| **`f16` storage** | None found. | 7.7 GB. | No stable `f16` kernel. | **No.** Halving is not enough at 5M by 1,024 (10.2 GB), and the engine holds `f32`. |
+| **Product quantisation** | None found for clustering or layout. | Tens of bytes per row. | Needs codebook training and asymmetric distance code. | **No.** A search-index technique; the engine may use it for its own neighbours and hand them over with `KnnGraph::from_parts`. |
+| **Memory-mapped input** | No effect on quality. | Input is not resident. | Fine for a sequential pass; the cell join reads rows in scattered order and would page. | **Yes, for the reduction pass only.** After it, every step works on the reduced copy in RAM. |
+| **Chunked kNN** | cuML partitions into clusters for data larger than device memory, "at the cost of accuracy". | Scratch per thread only. | See 5.1. | **Already the design** (2.4). |
+| **Mini-batch k-means** | scikit-learn: "generally only slightly worse than the standard algorithm". | No saving here. | Fewer passes. | **No.** Partition training already runs on a sample. |
+| **Fit on a sample, place the rest** | openTSNE's large-data example embeds 25,000 of 1,306,127 rows first and adds the rest from their neighbours in the sample; note that it then optimises all rows again, so it is a start, not the final map. `hdbscan`'s prediction guide advises to "retrain your model periodically to avoid drift". No published loss figures for topic maps. | Fit memory is bounded by the sample. | Fit cost is bounded by the sample; placing is one kNN query per row. | **Third choice** (2.13), after reduction. |
+
+**How the reduction works.**
+
+1. `Reduction::None`, `Truncate(m)` or `Pca(m)`.
+2. PCA is fitted on a seeded sample (mean, then the top m components by the same subspace iteration as the layout
+   start), then every row is projected in blocks with the kernel.
+3. The result is an owned n by m `f32` working copy. For cosine it is re-normalised. All later steps, and `place`, use
+   the working copy. The reduction is stored in the model, so new rows go through the same projection.
+
+**Why reduce before sampling.** A sample drops rows, and with them the small topics: a topic of 50 rows in 5M has about
+5 rows in a 10% sample, below any useful `min_cluster_size`, so it becomes noise in the fit and its other 45 rows are
+then placed as noise. Reduction keeps every row. Sampling is used only when the reduced data still does not fit, or the
+time budget requires it.
+
+**What is not known.** Whether a map and clusters built at 256 or 128 dimensions match those built at 768 on the owner's
+data. The published numbers are retrieval and task scores. Eval E1 measures it against the owner's gold standard.
+
+**Worked case (computed).** 5M by 768 on the 16 GB server, input memory-mapped: a 256-dimension working copy is 5.1 GB,
+working memory about 3.1 GB, scratch 0.5 GB; 8.7 GB in total. A full fit fits in memory without sampling.
+
+### 2.13 Placing new items (`place.rs`)
+
+Owner's ruling: indexes gain items every day, so new rows must be placed without a rebuild; and placing is also the
+route to scale (fit on a sample, place the rest).
+
+**The model.** `topic_map` returns a `MapModel`: the reduction, the cell centroids and cell membership, the map
+coordinates, the curve parameters, labels, strengths, the tree, and the fit statistics used for drift. It is plain
+arrays with `into_parts` and `from_parts`, so the engine stores it in its own format. The fitted working vectors are
+passed back in by the caller (`fitted: &Vectors`); `reduce` rebuilds them from the raw input when the engine did not
+keep them.
+
+**`place`, per new row** (after the guards of 2.11 and the model's reduction):
+
+1. **Neighbours among fitted rows.** Search the `probes` nearest cells exactly; keep k. New rows are never neighbours of
+   each other.
+2. **Same as a fitted row** (distance 0): take that row's coordinates, label and strength. `umap-learn` does the same:
+   "If a point is in our original data set it embeds at the original points coordinates."
+3. **Weights.** The same bandwidth search as the fit, on the new row's k distances (`umap-learn` calls this the
+   bipartite membership strengths).
+4. **Start position.** The weighted mean of the neighbours' coordinates (`umap-learn`'s `init_graph_transform`).
+5. **Optimise.** One third of the fit's epoch count (`umap-learn`'s rule when the epoch count is set). The new row is
+   pulled toward its fitted neighbours and pushed from fitted rows drawn as negative samples; fitted rows do not move.
+6. **Cluster.** Sum the weights of the neighbours by label. The row takes the label with the largest sum. It is `Noise`
+   if that label is `Noise`, or if its nearest fitted neighbour is farther than the `far_quantile` of fit-time
+   nearest-neighbour distances inside the winning cluster. Strength is the winning share.
+7. **Category.** The tree parents of the assigned cluster. No extra work.
+
+Random numbers for a row come from the stream for (seed, hash of the row's bytes). Together with step 1 this makes a
+placement a pure function of (model, vector, seed): placing batch A then batch B gives the same bytes as placing them
+together, at any thread count.
+
+**Alternatives.**
+
+| Choice | Alternative | Why not |
+|---|---|---|
+| Cluster by neighbour vote | Nearest cluster centroid | HDBSCAN clusters are not round; a point beside a long cluster can be nearer another centroid. The vote uses neighbours already found and needs no second layout. |
+| Cluster by neighbour vote | Insert into the condensed tree (`hdbscan.approximate_predict`) | Needs the new row in the 5-D clustering layout, so a second placement per row, and the condensed tree kept in the model. |
+| New rows independent of each other | Let a batch attract and repel itself, as a fit does | The result would depend on which rows arrive together; daily placement would not be reproducible. |
+| Epochs fixed by the model | `umap-learn`'s default of 100 epochs for up to 10,000 new rows and 30 above | It makes the result depend on batch size. |
+
+**Fit on a sample.** When the plan says so (2.14), `topic_map` draws a seeded sample, fits on it, then calls the same
+`place` for the other rows. Outputs cover all n rows; the report says which were fitted and which placed.
+
+**When a map is stale.** `place` returns additive drift counts; the engine sums them across batches and calls
+`staleness`. A rebuild is recommended when any of these holds:
+
+| Measure | Meaning | Threshold |
+|---|---|---|
+| Placed share | Placed rows divided by all rows on the map. | `max_placed_share` |
+| Noise gap | Noise share among placed rows minus noise share at fit time. New material that fits no cluster shows up here first. | `max_noise_gap` |
+| Distance ratio | Mean distance from placed rows to their nearest fitted neighbour, divided by the fit-time mean nearest-neighbour distance. Rises when new rows land in empty regions. | `max_distance_ratio` |
+| Hard conditions | The embedding model, the metric, the dimension or the reduction changed. | Always rebuild. |
+
+None of the three thresholds has a measured or published value. Eval E5 sets them. Until then `staleness` returns the
+three measures and the hard conditions, and `rebuild_recommended` is only set by thresholds the caller supplies.
+
+### 2.14 Planner (`plan.rs`)
+
+The owner asked for a machine check that picks the best-suited method. `plan` is a pure function:
+
+```rust
+pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan;
+pub struct Machine { pub ram_bytes: u64, pub cores: usize, pub kernel_gflops: f32, pub input_in_ram: bool }
+pub struct Budget  { pub seconds: Option<u32> }
+pub struct Hints   { pub matryoshka_dims: Vec<usize>, pub has_neighbors: bool }
+pub struct Plan {
+    pub reduction: Reduction, pub knn: KnnMethod, pub probes: usize,
+    pub fit_rows: usize, pub hdbscan: HdbscanPath,
+    pub peak_bytes: u64, pub seconds: Option<f32>, pub notes: Vec<PlanNote>,
+}
+pub fn calibrate() -> f32;   // times the kernel for a fraction of a second; the only part that touches the machine
+```
+
+It reads no clock and probes nothing, so the same inputs give the same plan and it is tested from a table of cases.
+`Machine::ram_bytes` is supplied by the caller: the standard library cannot report it, and a dependency for one number
+is not worth it. `topic_map` runs `plan` unless the caller passes a `Plan`.
+
+Rules, in order:
+
+| # | Rule | Source of the threshold |
+|---|---|---|
+| 1 | Neighbours supplied: no kNN step. Else n at most `exact_below`: exact. Else partitioned with `probes`. | `exact_below` and `probes` from S3 (cuML publishes 50,000 for its own switch). |
+| 2 | Peak memory = working copy (0 if no reduction and the input is in RAM) + 700 bytes per fitted row + scratch. Must be at most `ram_bytes` less a fixed reserve. | Arithmetic (5.3). The 700 is replaced by the measured figure from S14. |
+| 3 | No reduction if rule 2 and the time budget both hold at full dimension. This is the gold-standard configuration. | None. |
+| 4 | Otherwise the largest Matryoshka size in `Hints` that satisfies rule 2 and the budget, but not below `min_dim`. | `min_dim` from E1. |
+| 5 | Otherwise PCA to the largest of a fixed ladder (256, 128, 64) that satisfies them, not below `min_dim`. | Ladder fixed here; `min_dim` and whether PCA passes at all from E1. |
+| 6 | If nothing satisfies them, or n exceeds `fit_cap`: fit on the largest sample that does, place the rest. | `fit_cap` and the smallest acceptable sample share from E3. |
+| 7 | HDBSCAN: exact up to `hdbscan_exact_below` fitted rows, graph path above. | S6 and S7. |
+| 8 | Estimated seconds = each step's operation count divided by its rate: `kernel_gflops` for kernel-bound steps, recorded constants for the others. With no budget, time plays no part. | Constants from S14; none exist yet. |
+
+Each rule that fires adds a `PlanNote` with the rule number and the two numbers it compared, for example "rule 4:
+full dimension needs 19.0 GB, 14.0 GB available; truncated to 256". The notes are returned in the `TopicMap` report and
+logged.
+
+There is no quantisation choice in the plan, because v1 has no quantised path (2.12).
+
+**Default per scale band**, as the rules produce it (memory side computed; quality side pending E1 and E3):
+
+| Band | Plan |
+|---|---|
+| n up to `exact_below` | Full precision, exact kNN, exact HDBSCAN. |
+| Larger, and input plus working memory fit | Full precision, partitioned kNN. The gold standard. |
+| Does not fit, or over budget, at full dimension | Truncate (Matryoshka) or PCA, then as above. |
+| Still does not fit, or n above `fit_cap` | Reduce, fit on a sample, place the rest. |
+
+### 2.15 What is dropped
 
 | Dropped | Why |
 |---|---|
 | GMM | Full covariance is meaningless at d = 768 (1.3); no step of the pipeline uses it. |
 | `Vec<Vec<f64>>` and `ndarray` entry points | The engine holds one `f32` buffer (1.4). |
 | `utils` distances, `standardize_features`, `normalize_vectors`, `group_by_cluster` | Not used by the pipeline; `Labels` gives members directly. |
-| `sample_size` | Returns a partial layout (1.3). The full layout is the product. |
+| `sample_size` | Returns a partial layout (1.3). Replaced by fit-on-a-sample with `place`, which covers every row (2.13). |
 | HNSW parameters, `annembed` parameters | The parts are gone. |
 | Builders and positional functions | Replaced by plain parameter structs (3). |
 | All BLAS features, `build.rs`, `.cargo/config.toml` | No system library is linked. |
 | `plotters` examples | A font and image stack (`font-kit`, `core-text`, `gif` are in the lock file) to draw four pictures; examples write TSV. |
-| Placing new points into an existing layout | Clustering runs once per index build (owner's ruling); a rebuild reruns it. |
+| Quantised input (`int8`, binary, `f16`, product quantisation) | 2.12: reduction makes the input fit with one kernel; quantisation needs a second kernel and rescoring. |
 
 ## 3. Public API
 
-Free functions over three value types. No traits to implement, no generics over float type.
+Free functions over a few value types. No traits to implement, no generics over float type.
 
 ```rust
-// data.rs
+// data.rs, guard.rs
 pub enum Metric { Cosine, Euclidean }
-pub struct Vectors<'a> { /* &'a [f32], n, dim, metric, row norms */ }
+pub struct Vectors<'a> { /* &'a [f32], n, dim, metric, row norms, weights, InputReport */ }
 impl<'a> Vectors<'a> {
-    /// Checks length, finiteness and (for cosine) zero rows once, in parallel. Computes row norms; never copies data.
+    /// Fails only on shape. Runs the guards once, in parallel; never copies data.
     pub fn new(data: &'a [f32], dim: usize, metric: Metric) -> Result<Self>;
     pub fn len(&self) -> usize;
     pub fn dim(&self) -> usize;
+    pub fn report(&self) -> &InputReport;
 }
+pub enum Label { Cluster(u32), Noise, Excluded }
 
 // control.rs
 #[derive(Default, Clone, Copy)]
@@ -387,26 +637,34 @@ pub struct Control<'a> {
     pub progress: Option<&'a (dyn Fn(Progress) + Sync)>,
 }
 pub struct Progress { pub stage: Stage, pub done: u64, pub total: u64 }
-#[non_exhaustive] pub enum Stage { Partition, Neighbors, FuzzyGraph, LayoutInit, Layout, SpanningTree, Condense, /* ... */ }
+#[non_exhaustive] pub enum Stage { Guard, Reduce, Partition, Neighbors, FuzzyGraph, LayoutInit, Layout,
+                                   SpanningTree, Condense, Place, /* ... */ }
 
 // steps
+pub fn reduce(v: &Vectors, r: &Reduction, c: &Control) -> Result<Reduced>;        // owned working copy
 pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph>;
 pub fn layout(v: &Vectors, g: &KnnGraph, p: &LayoutParams, c: &Control) -> Result<Layout>;
 pub fn hdbscan(points: &Vectors, p: &HdbscanParams, c: &Control) -> Result<Clustering>;
 pub fn kmeans(v: &Vectors, p: &KMeansParams, c: &Control) -> Result<KMeansFit>;
 pub fn centroids(v: &Vectors, labels: &Labels) -> Result<Centroids>;
 pub fn topic_tree(centroids: &Centroids, level_sizes: &[usize]) -> Result<TopicTree>;
-pub fn representatives(v: &Vectors, labels: &Labels, p: &RepresentativeParams) -> Result<Vec<Vec<u32>>>;
+pub fn representatives(v: &Vectors, labels: &Labels, p: &RepresentativeParams, c: &Control) -> Result<Vec<Vec<u32>>>;
 pub fn keywords(docs: &TermDocs, labels: &Labels, p: &KeywordParams) -> Result<Vec<Vec<Keyword>>>;
 pub fn segment(passages: &Vectors, p: &SegmentParams) -> Result<Vec<usize>>;   // start index of each segment
 pub fn compare(a: &Labels, b: &Labels) -> Result<Stability>;
 
-// one call: steps 1 to 5 of the brief
+// one call, and what follows it
+pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan;
 pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMap>;
 pub struct TopicMap {
-    pub graph: KnnGraph, pub map: Layout, pub clustering: Clustering,
-    pub tree: TopicTree, pub representatives: Vec<Vec<u32>>,
+    pub model: MapModel,                    // what `place` needs; plain arrays
+    pub map: Layout, pub clustering: Clustering, pub tree: TopicTree,
+    pub representatives: Vec<Vec<u32>>,
+    pub report: MapReport,                  // InputReport, the Plan with its notes, fitted or placed per row
 }
+pub fn place(model: &MapModel, fitted: &Vectors, new: &Vectors, p: &PlaceParams, c: &Control) -> Result<Placement>;
+pub struct Placement { pub map: Layout, pub labels: Labels, pub strength: Vec<f32>, pub report: InputReport, pub drift: Drift }
+pub fn staleness(model: &MapModel, total: &Drift, t: &StalenessThresholds) -> Staleness;
 ```
 
 Values:
@@ -414,20 +672,25 @@ Values:
 | Type | Content |
 |---|---|
 | `KnnGraph` | `len()`, `k()`, `neighbors(i) -> &[u32]`, `distances(i) -> &[f32]`, `from_parts(...)`. |
-| `Layout` | `dim`, `coords: Vec<f32>` row-major, `as_vectors() -> Vectors` (Euclidean). |
-| `Labels` | `get(i) -> Option<u32>` (`None` is noise), `n_clusters()`, `members(c) -> &[u32]`, `noise() -> &[u32]`. Ids are 0..n_clusters in order of each cluster's smallest member, so they are stable. Built once; no `HashMap`. |
+| `Layout` | `dim`, `coords: Vec<f32>` row-major, `get(i) -> Option<&[f32]>` (`None` for excluded rows), `as_vectors() -> Vectors` (Euclidean). |
+| `Labels` | `get(i) -> Label`, `n_clusters()`, `members(c) -> &[u32]`, `noise() -> &[u32]`. Ids are 0..n_clusters in order of each cluster's smallest member, so they are stable. Built once; no `HashMap`. |
 | `Clustering` | `labels`, `strength: Vec<f32>`, `persistence: Vec<f32>`. |
 | `TopicTree` | Per level: the parent of each node of the level below, and node sizes. Level 0 is the clusters. |
+| `MapModel` | Reduction, cells, coordinates, curve parameters, labels, tree, fit statistics. `into_parts`, `from_parts`. |
+| `Drift` | Counts and sums behind the three measures of 2.13; `merge` adds two. |
+| `Staleness` | `placed_share`, `noise_gap`, `distance_ratio`, `hard: Option<HardReason>`, `rebuild_recommended`. |
 | `Stability` | `ari`, `ari_without_noise`, `matches: Vec<(u32, Option<u32>, f32)>`, `noise_a`, `noise_b`. |
 
 Rules:
 
 - **Parameters** are plain structs with public fields and `Default`; callers write
-  `LayoutParams { dim: 5, min_dist: 0.0, ..Default::default() }`. This beat builders: the four today are about 250 lines
-  that add nothing a struct literal lacks.
+  `LayoutParams { dim: 5, min_dist: 0.0, ..Default::default() }`. This beat builders (the other draft keeps them): the
+  four today are about 250 lines that add nothing a struct literal lacks.
+- **One label type.** `Label` is the other draft's enum with a third case. It replaced round 1's `Option<u32>` because
+  an excluded row is not noise.
 - **One error type**, `#[non_exhaustive]`, with `Display` and `std::error::Error` written by hand: `Shape`, `Empty`,
-  `NonFinite { row, col }`, `ZeroVector { row }`, `InvalidParam { name, reason }`, `TooFewPoints { need, got }`,
-  `LengthMismatch`, `TooLarge`, `Alloc { bytes }`, `Cancelled`.
+  `InvalidParam { name, reason }`, `TooFewPoints { need, got }`, `LengthMismatch`, `ModelMismatch`, `TooLarge`,
+  `Alloc { bytes }`, `Cancelled`. Bad rows are not errors (2.11).
 - **No panics.** `unwrap`, `expect` and `panic!` are denied by lint outside tests. `unsafe` exists only in `linalg.rs`,
   behind length checks. Large buffers use `try_reserve_exact` and return `Alloc`. Every parameter is validated before
   work starts.
@@ -435,11 +698,13 @@ Rules:
   its work. **Progress** is called from the same points, at most once per block. A flag plus a callback beat a single
   callback returning "stop": the engine can cancel from another thread without waiting to be called.
 - **Threads.** Functions run on the Rayon pool they are called from; a caller limits threads with its own
-  `pool.install`. No thread-count parameter.
+  `pool.install`. No thread-count parameter and no pool parameter.
 - **Determinism.** Same input, parameters and seed on the same machine give the same bytes at any thread count. Across
-  CPU families the kernel's instruction set differs, so only the quality bars of section 6 are promised (9.10).
+  CPU families the kernel's instruction set differs, so only the quality bars of section 6 are promised (9.6).
 - **Logging.** One `tracing` span per stage at `info` with n, d, k and elapsed time; per-epoch and per-round detail at
   `debug`. Nothing is printed.
+- **No `serde` feature.** Every result and the model are plain arrays with `into_parts` and `from_parts`; the engine
+  stores them in its own format. A feature can be added later without breaking anything.
 
 ## 4. Dependency decisions
 
@@ -500,13 +765,13 @@ that on either machine and `gemm` passes, switch to `gemm` with `default-feature
   which is the opposite of this crate's block-parallel design, so it needs a second driver, not a second kernel. Calling
   it from eight Rayon workers at once is not something it is known to scale under, and nothing here measured it.
 - It would make macOS results differ from Linux results on the same seed by more than rounding in the kernel.
-- The seam is `linalg::dots`. **What would change the answer:** story S12 shows that a full build at 1M by 768 on Apple
+- The seam is `linalg::dots`. **What would change the answer:** story S14 shows that a full build at 1M by 768 on Apple
   silicon is in a slower order-of-magnitude class than the owner accepts, and the kernel is where the time goes.
 
 ## 5. Speed and memory targets
 
 The owner's rule: only order-of-magnitude losses matter. So targets are classes, and the fail line is the next class up.
-No full step has been measured yet; S12 records real numbers and they replace this table.
+No full step has been measured yet; S14 records real numbers and they replace this table.
 
 ### 5.1 Kernel-bound steps
 
@@ -526,12 +791,13 @@ The cell count and probe count are tuned in S3; more cells move work from the jo
 ### 5.2 Steps with no basis for a number yet
 
 Layout optimisation, the spanning tree, condensing and the kNN on the layout have no measured or published rate that
-applies to this design. Their targets are set by their first measurement (S4, S5, S6) and then held as a regression
+applies to this design. Their targets are set by their first measurement (S5, S6, S7) and then held as a regression
 line. The acceptance rule until then: at 1M points none of them may take longer than the kNN step on the same machine.
 
 ### 5.3 Memory
 
-The input is borrowed and never copied. Input sizes (computed):
+The input is borrowed and never copied, unless the plan reduces it; then one working copy of n by m `f32` is made
+(2.12) and the input need not stay in RAM. Input sizes (computed):
 
 | n by d | Bytes |
 |---|---|
@@ -540,8 +806,8 @@ The input is borrowed and never copied. Input sizes (computed):
 | 5M by 768 | 15.4 GB |
 | 5M by 1,024 | 20.5 GB |
 
-The last two do not fit a 16 GB server next to anything else. That is a limit of the brief's scale, not of this design;
-see 9.2.
+The last two do not fit a 16 GB server next to anything else at full dimension. Section 2.12 is the answer: a
+256-dimension working copy of 5M rows is 5.1 GB.
 
 Working memory of the full pipeline, per point, at k = 15 (computed):
 
@@ -560,8 +826,29 @@ Working memory of the full pipeline, per point, at k = 15 (computed):
   graphs need not be alive together.
 - Scratch per thread at d = 768 is at most about 45 MB (a gathered 1,024-row block, a gathered cell of up to 4,096 rows
   and one output block), so at most about 0.45 GB at 10 threads (computed).
-- **Target:** peak working memory at most 700 bytes per point plus 0.5 GB, checked in S12 with a counting allocator in
+- **Target:** peak working memory at most 700 bytes per point plus 0.5 GB, checked in S14 with a counting allocator in
   the benchmark binary.
+
+### 5.4 Parity with the Python reference tools
+
+The coordinator's bar: on the same machine and the same 100k and 1M real embeddings, no step slower than the Python
+reference at equal quality. The coordinator's topic-map experiment measures the Python side first. Accepted, with three
+conditions that keep the comparison fair and inside the owner's speed ruling:
+
+| Step | Reference | Bar |
+|---|---|---|
+| kNN graph | `pynndescent` | No slower, compared at the recall this crate reaches (at least the 6.2 bar). |
+| Layout | `umap-learn` with `random_state` set | No slower. A seeded `umap-learn` run is the equal-quality comparison, because this crate's result is reproducible; the `umap-learn` FAQ says it uses its multithreaded path only when "run without a random seed". The unseeded time is recorded beside it. |
+| HDBSCAN | `hdbscan` and `fast_hdbscan` on the same layout | No slower than `hdbscan`. Against `fast_hdbscan`: recorded, and within the owner's tolerance below. |
+| K-means | `sklearn.cluster.KMeans` | Within the owner's tolerance below, not strict parity. |
+
+- **Why k-means is not strict.** scikit-learn's k-means assignment is a BLAS matrix multiply (`_k_means_lloyd.pyx` calls `_gemm`). The owner ruled
+  that a pure-Rust kernel is the default and that the simplest dependency story beats the last 2 to 4 times. A strict
+  "no slower" bar on a kernel-bound step would overturn that ruling through the back door.
+- **Tolerance.** A step slower than its reference by more than 2 times is reported to the owner; by more than 4 times
+  it fails. Both figures are the owner's own range.
+- **End to end.** The whole pipeline at 100k and 1M must be no slower than the Python pipeline run the same way. This
+  is the bar that matters to the engine.
 
 ## 6. Proof of correctness against references
 
@@ -594,17 +881,70 @@ Working memory of the full pipeline, per point, at k = 15 (computed):
 | Ward tree | `scipy.cluster.hierarchy.linkage(method="ward")` | Merge heights within 1e-4 relative; identical partitions at every cut. |
 | Keywords | `bertopic.vectorizers.ClassTfidfTransformer` | Scores within 1e-5; same top 10 terms per cluster. |
 | Stability | `sklearn.metrics.adjusted_rand_score` | Within 1e-9. |
-| Segments | A NumPy version of the same algorithm in `reference/` | Identical boundaries. Quality bar is set in S9 (9.9). |
+| Segments | A NumPy version of the same algorithm in `reference/` | Identical boundaries. Quality bar is set in S10 (9.7). |
+
+Added in round 2:
+
+| Part | Reference | Bar |
+|---|---|---|
+| Guards | Hand-built inputs, one per reason and mixes | Counts and row ids exact; every output follows the table in 2.11. |
+| Duplicate weights | The crate's exact HDBSCAN on the uncollapsed rows | Identical labels for every row. |
+| Reduction, PCA | `sklearn.decomposition.PCA` | Subspace angle between the two component sets below 1e-3 radians; explained variance within 1e-3 relative. |
+| Placement, layout | `umap-learn` `transform` on the same split | Trustworthiness at 15 neighbours of the placed rows at least `umap-learn`'s minus 0.02 (initial). |
+| Placement, labels | A full refit on fitted plus new rows | ARI is recorded in eval E3; no bar until E3 gives the seed floor. |
+| Planner | A table of (inputs, expected plan) cases, including every rule boundary | Exact. |
 
 ### 6.3 Properties tested without a reference
 
 - **Determinism:** each public function, same seed, 1 thread against 8 threads: identical output bytes.
-- **Bad input:** generated cases (empty, one row, n below k, NaN, infinities, zero rows, all rows identical, half the
-  rows duplicated, `dim` not dividing the length, every parameter at 0 and at its maximum) return an `Error` and never
-  panic. Run under the test profile with overflow checks on.
+- **Bad input:** generated cases (empty, one row, n below k, NaN, infinities, zero rows, constant rows, all rows
+  identical, half the rows duplicated, `dim` not dividing the length, every parameter at 0 and at its maximum) never
+  panic. Bad rows are excluded and reported (2.11); a bad shape or parameter returns an `Error`. Run under the test
+  profile with overflow checks on.
 - **Cancel:** with the flag already set, every long function returns `Cancelled` without doing a full block. With the
   flag set mid-run, it returns after at most one further block, cell or epoch.
 - **Progress:** `done` never decreases and ends equal to `total` for every stage.
+- **Placement is a pure function:** placing A then B gives the same bytes as placing A and B together, and the same at
+  1 and 8 threads. Placing a fitted row returns its fitted coordinates and label.
+- **Bad rows never fail a run:** `topic_map` and `place` return `Ok` for every generated input whose length is a
+  multiple of `dim`.
+
+### 6.4 Evals that set the planner's and the guards' thresholds
+
+These do not exist yet. They are run on the owner's noisy data (Reddit threads, podcast transcripts) at 100k and 1M
+rows of raw 768-dimension `f32`, with 20 Newsgroups as the public stand-in.
+
+**Gold standard** (the owner's definition): full-precision raw embeddings, exact kNN, the full pipeline at default
+parameters. Exact kNN at 100k is 1.5e13 operations, 29 to 56 s; at 1M it is 1.5e15, 48 to 94 minutes, run once and
+kept (derived).
+
+**Seed floor.** The gold run is repeated with 5 seeds. The spread of ARI between gold runs, of trustworthiness and of
+noise share is the floor: a variant cannot be asked to agree with gold better than gold agrees with itself.
+
+**Measures for every variant, against gold:**
+
+| Measure | Definition |
+|---|---|
+| kNN recall at 15 | Share of gold's exact raw-space neighbours that the variant's graph contains. |
+| Trustworthiness at 15 | Of the variant's 2-D map, judged against raw-space neighbours. |
+| ARI | Variant labels against gold labels, on rows both keep. |
+| Noise share | Difference from gold. |
+| Small-topic recall | Share of gold clusters below 4 times `min_cluster_size` that have a variant cluster with Jaccard at least 0.5. |
+| Time and peak memory | From the benchmark harness. |
+
+**Pass rule:** ARI and small-topic recall inside the seed floor's range, trustworthiness within 0.02 of gold, noise
+share inside the floor's range.
+
+| Eval | Variants | Sets |
+|---|---|---|
+| E1 Reduction | Truncation to 512, 256, 128. PCA to 256, 128, 64, 50. | `min_dim`; whether truncation and PCA are allowed at all (planner rules 4, 5). |
+| E2 Approximate kNN | `probes` 2 to 16; cell count at 1, 2 and 4 times √n. | `probes`, cell count (S3 runs this on fixtures; E2 repeats it on the owner's data). |
+| E3 Fit on a sample | Sample share 50%, 25%, 10%, 5%, rest placed. | `fit_cap`, the smallest acceptable share (rule 6), `far_quantile`, the placement-label bar of 6.2. |
+| E4 Duplicates | Real data with planted groups of exact and near copies at rising rates; `dup_eps` swept. | `dup_eps` default. |
+| E5 Staleness | Fit on the oldest 50%, place the rest in time order in steps of 5%; at each step compare with a full rebuild. | The three thresholds of 2.13, from where ARI against the rebuild leaves the seed floor. |
+
+Quantisation has no eval in v1. If E1 shows that no reduction passes, an `int8` eval on the same measures is the next
+step.
 
 ## 7. Docs and examples
 
@@ -613,7 +953,8 @@ Working memory of the full pipeline, per point, at k = 15 (computed):
 | `README.md` | What it is, a 20-line quickstart that is also a doc test, the pipeline in one diagram, "no system libraries", link to docs.rs. |
 | rustdoc | The API reference. Every public function has an example that runs as a doc test. |
 | `docs/ALGORITHMS.md` | One section per part: the paper, where this differs from the reference implementation and why, the parameters. |
-| `docs/TOPIC_MAPS.md` | The guide for the engine's use: the eight steps, what to persist, advice for noisy data (noise rate, `min_cluster_size`, duplicates). Replaces `docs/TOPIC_MINING.md`. |
+| `docs/TOPIC_MAPS.md` | The guide for the engine's use: the eight steps, what to persist, placing daily items and when to rebuild, the input report, advice for noisy data. Replaces `docs/TOPIC_MINING.md`. |
+| `docs/SCALE.md` | The survey of 2.12, the planner's rules, and the eval results as they arrive. |
 | `docs/PERFORMANCE.md` | Measured tables only: machine, commit, date, command. Replaces the two performance files, which hold no numbers. |
 | `CHANGELOG.md`, `CONTRIBUTING.md`, `LICENSE`, `CODE_OF_CONDUCT.md` | Kept. `DEVELOPING.md` folds into `CONTRIBUTING.md`. |
 | Deleted | `API.md`, `ALGORITHMS.md` (root), `PERFORMANCE.md`, `PERFORMANCE_OPTIMIZATIONS.md`, `VALIDATION_SUMMARY.md`, `OPEN_SOURCE_REVIEW.md`, `docs/ARCHITECTURE.md`, `hnsw_embedding_demo.png`. |
@@ -626,61 +967,143 @@ Examples, each under 100 lines, no extra dependencies:
 | `topic_map.rs` | Reads a raw `f32` file and a text file; writes the map, labels, tree, representatives and keywords as TSV. A 20-line plotting script sits beside it. |
 | `segments.rs` | One transcript's passage vectors to segments. |
 | `stability.rs` | Two seeds, then `compare`. |
+| `place.rs` | Fit on the first half of a file, place the second half, print the drift measures. |
+| `plan.rs` | Prints the plan and its notes for a given n, d, RAM and budget. |
 | `progress_cancel.rs` | A progress bar on standard error and cancel on Ctrl-C through a flag. |
 | `benches/pipeline.rs` | Plain `std::time` harness; prints one line per stage and peak allocation. No Criterion. |
 
 ## 8. Build stories
 
-Each story lands with its tests and reference fixtures. `Control` is threaded through from S1, not added at the end.
+Each story lands with its tests and reference fixtures. `Control` and the guards are in from S1, not added at the end.
+After S1, the stories S2, S3, S9, S10 and S11 touch separate files and can run side by side; the rest follow their
+inputs. CI adds `missing_docs` and `cargo deny` from the other draft.
 
 | # | Story | Done when |
 |---|---|---|
 | S0 | **Clean slate.** Delete the old source, dependencies, `build.rs`, `.cargo/config.toml` and the docs listed in 7. New `Cargo.toml` (edition 2024, checked minimum Rust version, correct repository URL), lints, CI on Linux, macOS and Windows with default features. | `cargo tree -e normal` lists the three dependencies of 4.2 and nothing that links a system library; the exact crate count is recorded. CI is green on three systems with no packages installed. |
-| S1 | **Foundations and the kernel decision.** `data.rs`, `error.rs`, `control.rs`, `rng.rs`, `linalg.rs`. Extend the probe: single-threaded kernel inside a Rayon loop over blocks, for `matrixmultiply` and `gemm` 0.19, on the M1 Pro and the x86 server. | Kernel, generator and bad-input bars of 6 pass. The block-parallel rates for both machines are in `docs/PERFORMANCE.md`, and the kernel is chosen by the rule in 4.2. |
-| S2 | **K-means.** | K-means bars pass; determinism at 1 and 8 threads; one round at 100k by 768, k = 1,000 is timed and recorded. |
-| S3 | **kNN graph.** Exact, partitioned, `from_parts`. Tune cell count and `probes`. | Both kNN bars pass on all fixtures; the chosen defaults and the recall they give are recorded; 1M by 768 is timed on both machines. If no setting up to 16 probes passes, the refinement pass of 2.4 is added and re-measured. |
-| S4 | **Layout.** Fuzzy graph, curve fit, PCA start, optimiser. | Fuzzy-graph, curve and layout bars pass; identical bytes at 1 and 8 threads; 100k and 1M are timed. Question 9.5 is answered with numbers. |
-| S5 | **HDBSCAN, exact path.** Prim, hierarchy, condense, selection, strengths. | Spanning-tree and exact HDBSCAN bars pass on blobs, moons and the digits layout. |
-| S6 | **HDBSCAN, graph path, and the clustering space.** | Graph-path bar passes. On the private noisy sample, clustering the 5-D layout and clustering the 2-D map are compared on noise fraction, cluster count and seed-to-seed ARI; the pipeline default is fixed from that and written into `docs/ALGORITHMS.md`. |
-| S7 | **Centroids, topic tree, representatives.** | Ward bar passes; cuts are nested (tested); representative ids are members of their cluster and distinct; the default `diversity` is chosen from the private sample and recorded. |
-| S8 | **Keywords.** | Keyword bar passes; 1M documents run without building a cluster-by-term matrix (checked by the allocation counter). |
-| S9 | **Segments.** | Boundaries match the NumPy reference; on a labelled transcript set the method beats equal-length splitting on Pk (Beeferman and others 1999) and WindowDiff (Pevzner and Hearst 2002); defaults for `window`, `cutoff`, `min_len` are fixed from that run. |
-| S10 | **Compare.** | ARI bar passes; a run compared with itself gives ARI 1 and all Jaccard 1; a relabelled copy gives the same. |
-| S11 | **`topic_map` and the control audit.** | One call produces all five outputs; the cancel, progress and determinism properties of 6.3 pass for every public function; a `tracing` test subscriber sees one span per stage and no output on standard out. |
-| S12 | **Scale run.** 100k and 1M by 768, and 5M by 256, on both machines. | Per-stage times and peak memory are in `docs/PERFORMANCE.md`; the memory target of 5.3 holds; no stage is in a worse class than 5.1 and 5.2 allow, or the stage is fixed and re-run. |
-| S13 | **Docs and examples.** | Every file in 7 exists; all examples and doc tests run in CI; `cargo publish --dry-run` passes. |
-| S14 | **Accelerate decision (only if S12 triggers it).** | The condition in 4.2 is checked against S12's numbers and the outcome is written down either way. |
+| S1 | **Foundations, guards and the kernel decision.** `data.rs`, `guard.rs`, `error.rs`, `control.rs`, `rng.rs`, `linalg.rs`. Extend the probe: single-threaded kernel inside a Rayon loop over blocks, for `matrixmultiply` and `gemm` 0.19, on the M1 Pro and the x86 server. | Kernel, generator and guard bars of 6 pass. The block-parallel rates for both machines are in `docs/PERFORMANCE.md`, and the kernel is chosen by the rule in 4.2. |
+| S2 | **K-means**, weighted. | K-means bars pass; determinism at 1 and 8 threads; one round at 100k by 768, k = 1,000 is timed and recorded. |
+| S3 | **kNN graph.** Exact, partitioned, `from_parts`, the near-duplicate collapse and repair. Tune cell count and `probes`. | Both kNN bars pass on all fixtures; the chosen defaults and the recall they give are recorded; 1M by 768 is timed on both machines. If no setting up to 16 probes passes, the refinement pass of 2.4 is added and re-measured. |
+| S4 | **Reduction.** Truncation and PCA. | PCA bar passes; 5M by 768 from a memory-mapped file is reduced to 256 with peak memory at most the working copy plus scratch, measured. |
+| S5 | **Layout.** Fuzzy graph, curve fit, PCA start, optimiser. | Fuzzy-graph, curve and layout bars pass; identical bytes at 1 and 8 threads; 100k and 1M are timed. Question 9.3 is answered with numbers. |
+| S6 | **HDBSCAN, exact path**, weighted. Prim, hierarchy, condense, selection, strengths. | Spanning-tree, exact HDBSCAN and duplicate-weight bars pass on blobs, moons and the digits layout. |
+| S7 | **HDBSCAN, graph path, and the clustering space.** | Graph-path bar passes, or the k-d tree Boruvka is built instead (2.6). On the private noisy sample, clustering the 5-D layout and clustering the 2-D map are compared on noise share, cluster count and seed-to-seed ARI; the pipeline default is fixed from that and written into `docs/ALGORITHMS.md`. |
+| S8 | **Centroids, topic tree, representatives.** | Ward bar passes; cuts are nested (tested); representative ids are members of their cluster and distinct; the default `diversity` is chosen from the private sample and recorded. |
+| S9 | **Keywords.** | Keyword bar passes; 1M documents run without building a cluster-by-term matrix (checked by the allocation counter). |
+| S10 | **Segments.** | Boundaries match the NumPy reference; excluded passages follow 2.11; on a labelled transcript set the method beats equal-length splitting on Pk (Beeferman and others 1999) and WindowDiff (Pevzner and Hearst 2002); defaults for `window`, `cutoff`, `min_len` are fixed from that run. |
+| S11 | **Compare.** | ARI bar passes; a run compared with itself gives ARI 1 and all Jaccard 1; a relabelled copy gives the same. |
+| S12 | **Place and staleness.** `MapModel`, `place`, `Drift`, `staleness`. | Placement layout bar and the pure-function property pass; a model survives `into_parts` and `from_parts` with identical placements; drift counts from two batches merge to the counts of one. |
+| S13 | **Planner, `topic_map`, and the control audit.** Fit-on-a-sample goes through `place`. | The planner table passes; one call produces every output for all n rows, with the report; the cancel, progress and determinism properties of 6.3 pass for every public function; a `tracing` test subscriber sees one span per stage and no output on standard out. |
+| S14 | **Scale and parity run.** 100k and 1M by 768, and 5M by 768 reduced to 256, on both machines, beside the Python timings from the coordinator's experiment. | Per-stage times and peak memory are in `docs/PERFORMANCE.md`; the memory target of 5.3 and the bars of 5.4 hold, or the stage is fixed and re-run; the planner's time constants and the 700 bytes per row are replaced by measured values. |
+| S15 | **Evals E1 to E5** on the owner's data. | Each eval's table is in `docs/SCALE.md` with the seed floor; `min_dim`, `fit_cap`, `dup_eps`, `probes` and the staleness thresholds are set from them, or the owner is told which variant failed. |
+| S16 | **Docs and examples.** | Every file in 7 exists; all examples and doc tests run in CI; `cargo publish --dry-run` passes. |
+| S17 | **Accelerate decision (only if S14 triggers it).** | The condition in 4.2 is checked against S14's numbers and the outcome is written down either way. |
 
 ## 9. Open questions
 
-1. **Kernel rate under block parallelism.** Not measured: eight single-threaded `matrixmultiply` kernels side by side,
-   and anything at all on the x86 server. S1 decides `matrixmultiply` or `gemm`. `gemm` 0.19.0 is also unmeasured.
-2. **The top corner does not fit.** 5M by 768 is 15.4 GB and 5M by 1,024 is 20.5 GB of input on a 16 GB server. Options:
-   the engine passes a memory-mapped slice (the API allows it, but the cell join reads rows in scattered order and will
-   page); the engine passes shortened vectors; or the server corner is capped at about 5M by 256. Owner's call.
-3. **Recall of cell-level probing.** Each cell shares one probe list, which is weakest for points near a cell edge. If
-   0.90 is not reached cheaply, the choice is per-point probe lists or a refinement pass. Also open: whether 0.90 is the
-   right bar, or whether only the downstream bars should count.
-4. **Which space HDBSCAN runs on.** The 5-D layout (published practice), the 2-D map (one layout fewer, clusters match
-   the picture), or directly on the high-dimensional kNN graph (no layout at all). Not measured on the owner's data; S6.
-5. **Optimiser for the per-epoch layout.** Plain steps or Adam; whether 200 epochs is enough in this scheme at 1M and
-   more; how long it takes. No number exists for any of these.
-6. **Getting "hundreds of small clusters".** Excess-of-mass selection tends to keep large clusters; leaf selection gives
-   small ones. Whether `min_cluster_size` should scale with n, and how much noise the owner's data produces, are
-   unknown. A helper that assigns noise points to the nearest cluster above a similarity floor is left out of v1 until
-   the noise rate is seen.
-7. **Ward or average linkage for categories**, and whether "about 10" should be balanced in size.
-8. **Keywords boundary.** Term ids from the engine's tokeniser, or text in and tokenising here. Whether to ship a stop
-   list, which languages, and whether two-word terms are wanted.
-9. **Segmentation quality.** No labelled transcript set is named. Candidates: podcast chapters, video chapters. If
-   TextTiling does not beat the baseline clearly, the dynamic-programming method is the next candidate.
-10. **Determinism across machines.** Same bytes across thread counts on one machine is the promise. Same bytes between
-    Apple silicon and x86 would need a kernel without fused multiply-add differences; not proposed, but the engine
-    should say if a server-built map must equal a laptop-built one.
-11. **Bad rows.** v1 returns an error naming the first zero or non-finite row. For a 5M build the engine may prefer
-    "exclude and report" so one empty document does not fail the run; that needs a rule for what an excluded row gets
-    in each output.
-12. **Does the engine supply its own neighbours?** If its search index can return k neighbours per row, step 1 is
-    `KnnGraph::from_parts` and the largest stage disappears for that user.
-13. **Thread-scaling oddity.** One 6-thread `gemm` run measured below the 4-thread run (257 against 297 GFLOP/s) on a
-    machine that was not idle. S1 should measure on a quiet machine before any scaling figure is quoted.
+Settled since round 1: the kernel decision rule (S1), bad rows (2.11), input that does not fit (2.12), engine-supplied
+neighbours (`from_parts`).
+
+**Technical, answered by a story or an eval:**
+
+1. **Recall of cell-level probing.** Each cell shares one probe list, weakest for rows near a cell edge. If 0.90 is not
+   reached cheaply, the choice is per-row probe lists or a refinement pass (S3, E2).
+2. **Which space HDBSCAN runs on.** The 5-D layout (published practice), the 2-D map, or the high-dimensional kNN graph
+   directly (S7).
+3. **Optimiser for the per-epoch layout.** Plain steps or Adam; whether 200 epochs is enough at 1M; how long it takes.
+   No number exists (S5).
+4. **Getting "hundreds of small clusters".** Excess-of-mass or leaf selection, and whether `min_cluster_size` should
+   scale with n (S7).
+5. **Ward or average linkage for categories** (S8).
+6. **Determinism across machines.** Same bytes across thread counts on one machine is the promise. Across Apple silicon
+   and x86 only the quality bars hold.
+7. **Segmentation quality.** No labelled transcript set is named (S10).
+8. **Every eval threshold:** `min_dim`, `fit_cap`, `dup_eps`, `far_quantile`, the three staleness thresholds (S15).
+
+**For the owner:**
+
+1. **Parity bar wording (5.4).** Strict "no slower" on k-means conflicts with the pure-Rust kernel ruling. This spec
+   uses the owner's own 2 to 4 times range there and strict parity elsewhere and end to end. Confirm or overrule.
+2. **Small topics under sampling (2.12).** Fitting on a sample loses topics smaller than about `min_cluster_size`
+   divided by the sample share. The plan therefore reduces dimension before it samples. If losing small topics at 5M is
+   acceptable, sampling could come first and builds would be faster.
+3. **Near duplicates before E4.** v1 ships collapsing exact duplicates only. If Reddit reposts already hurt today, E4
+   should run before S7, not in S15.
+4. **Excluded rows on the map.** They get NaN coordinates in the raw array (and `None` from the accessor). The
+   alternative is (0, 0), which draws a false dot. Say if the engine's storage cannot hold NaN.
+5. **RAM for the planner.** The caller passes it. Say if the crate should detect it itself, which means platform code
+   or a dependency.
+6. **Time budget.** The planner can only honour one after S14 records per-step constants. Until then a budget is
+   ignored and the plan says so in its notes.
+7. **Where the engine keeps the fitted working vectors.** `place` needs them. Either the engine stores the reduced copy
+   (5.1 GB at 5M by 256) or it re-reduces from raw on each placement run (seconds, derived).
+8. **Keywords boundary.** Term ids from the engine's tokeniser (this spec and the other draft agree), with a small text
+   helper for public users. Stop list and languages are still the owner's call.
+9. **The 16 GB server at full dimension.** 5M by 768 can only be the gold standard on a machine with more RAM; on the
+   server it is always reduced. Confirm that gold runs at 100k and 1M are enough for E1.
+
+## 10. Round 2: what changed and what I refuted
+
+### 10.1 Accepted and changed
+
+| Item | Change |
+|---|---|
+| Owner: keep placing new items | Round 1 dropped it; that was wrong for a daily-synced index. New 2.13: `MapModel`, `place`, neighbour-vote labels with a noise rule, categories from the tree, drift measures and the rebuild rule. |
+| Owner: bad vectors are excluded and reported | Round 1 failed on the first bad row. New 2.11: five reasons, what every output gives an excluded or collapsed row, the report shape. |
+| Owner question A | New 2.12: survey with published numbers and a decision per technique. |
+| Owner question B | Answered in 10.3 and folded into 2.4, 2.12 and 2.13. |
+| Owner question C | New 2.14: the planner; 6.4: the evals that set its thresholds. |
+| Coordinator 7: parity bar | New 5.4, with one exception (below). |
+| From the other draft | `Label` enum (extended with `Excluded`); random representatives for intruder checks; `missing_docs` and `cargo deny` in CI; the list of stories that can run in parallel. |
+| Coordinator 1 to 5 | No change needed; the round 1 designs stand. |
+
+### 10.2 Refuted or narrowed
+
+| Claim | Position | Evidence |
+|---|---|---|
+| "Exclude and report" covers dimension mismatch. | Refuted for this one case. It stays an error. | The input is one flat buffer; a length that is not a multiple of `dim` cannot be pinned on a row, so there is nothing to exclude. |
+| Each step no slower than the Python reference. | Narrowed. Strict for kNN, layout (seeded against seeded), HDBSCAN against `hdbscan`, and end to end. K-means is held to the owner's 2 to 4 times range. | scikit-learn's k-means runs on a tuned BLAS; the owner ruled a pure-Rust kernel and "simplest dependency story over the last 2 to 4 times". The `umap-learn` FAQ: multithreaded only "without a random seed". |
+| The planner picks a quantisation. | Refuted for v1. No quantised path exists, so there is nothing to pick. | Published retention is for retrieval and varies by model: `int8` 90.79% to 100%, binary 74.77% to 96.45% (Hugging Face article). It needs a second kernel. Truncation to 256 already brings 5M by 768 to 5.1 GB. |
+| `umap-learn`'s docs recommend PCA before UMAP. | Narrowed. The FAQ shows it as "a typical pipeline" and lists PCA "for very large or high dimensional datasets"; it gives no quality figures. | `umap-learn` FAQ. For EmbeddingGemma, truncation has published scores and needs no fit, so it comes before PCA. |
+| Fit on a sample is the natural route to scale. | Narrowed. It is the third choice, after reduction. | Sampling removes small topics (2.12, arithmetic). The openTSNE example that samples 25,000 of 1.3M re-optimises all rows afterwards; it is a start position, not a finished map. |
+| The k-d tree route for HDBSCAN. | Not adopted, but named as the fallback, and it is the safer route on exactness (2.6). | `fast_hdbscan` README; the kNN-edge spanning tree has no exactness guarantee. With fit-on-a-sample the 5M case need not arise. |
+| Other draft: exact kNN up to about 200k. | Not adopted as a number. The threshold is set by S3. | 2·n²·d at 200k by 768 is 6.1e13 operations, 114 to 225 s (derived); cuML switches at 50,000. |
+| Other draft: peak memory at most 1.5 times the input. | Not adopted. | Working memory does not scale with d: about 620 bytes per row (computed). At d = 64 that is 2.4 times the input; at d = 768 it is 0.2 times. A per-row bound is the right shape. |
+| Other draft: `serde` feature, caller-passed thread pool, k-means‖, mini-batch mode, GLOSH, silhouette, NMI, average and complete linkage. | Not adopted. | None is needed by the eight steps of the brief or by the owner's rulings; each can be added later without breaking the API. Chapter boundaries passing through `segment` unchanged is the caller not calling it. |
+
+### 10.3 Answers to the owner's questions, in short
+
+- **A. Are there algorithms for 5M?** Yes, and the cheapest is not exotic: reduce the dimension first. Truncation to 256
+  costs 1.5 points of MTEB on EmbeddingGemma (61.15 to 59.68, published) and turns 15.4 GB into 5.1 GB; PCA is the same
+  idea for other models; sampling with placement is the fallback; quantisation is left out of v1. What it does to map
+  and cluster quality on the owner's data is not published anywhere and is eval E1.
+- **B. What does reference practice do at scale?** Three things, and none of them is quantisation.
+  - **PCA first:** the `umap-learn` FAQ's typical pipeline (300+ dimensions to 50, then UMAP); openTSNE on 1,306,127
+    rows by 50 components.
+  - **Partition or sample:** cuML partitions the kNN step into clusters for data larger than device memory, and uses
+    brute force below 50,000 rows; openTSNE embeds a 25,000-row sample and adds the rest; BERTopic's FAQ points to
+    `low_memory`, to online topic modelling in chunks, and says "sufficient RAM is necessary" for millions of documents.
+  - **A GPU:** `umap-learn` and BERTopic both send large jobs to cuML. cuML itself notes that a fixed `random_state`
+    costs speed and memory and that NN-Descent is not reproducible.
+  - At about 5,800 abstracts (the Alammar map the owner studied) none of this is needed, and the plan's first band is
+    exact everything.
+- **C. Can a machine check pick the method?** Yes: 2.14. Memory rules are arithmetic and can ship at once. The quality
+  thresholds (`min_dim`, `fit_cap`, `probes`, `dup_eps`, staleness) come from evals E1 to E5, which do not exist yet and
+  are specified in 6.4 against the owner's gold standard.
+
+## 11. Sources read on 10 Dec 2026
+
+| Source | Used for |
+|---|---|
+| EmbeddingGemma model card, `huggingface.co/google/embeddinggemma-300m` | Matryoshka sizes and MTEB scores by dimension. |
+| "Binary and Scalar Embedding Quantization", `huggingface.co/blog/embedding-quantization` | Retention, memory and speed of `int8` and binary vectors. |
+| `umap-learn` FAQ and `transform` page, `umap-learn.readthedocs.io`; `umap/umap_.py` on GitHub (master) | PCA as typical pipeline; seeded runs are single-threaded; the `unique` option; `transform` start position and epoch rule (lines 2313 to 2320, 4574 to 4582); fit epochs (lines 1902 to 1905). |
+| cuML UMAP documentation, `docs.nvidia.com/cuml` | Brute force up to 50,000 rows; partitioned kNN for large data; reproducibility notes. |
+| BERTopic FAQ and tips, `maartengr.github.io/BERTopic` | Memory advice, online topic modelling, cuML, PCA start for UMAP. |
+| openTSNE "Embedding large data sets" example, `opentsne.readthedocs.io` | 1,306,127 rows by 50 components; 25,000-row sample, rest added from neighbours. |
+| `hdbscan` prediction tutorial, `hdbscan.readthedocs.io` | Holding a clustering fixed for new points; "retrain your model periodically to avoid drift". |
+| `fast_hdbscan` README, GitHub | Optimised for low-dimensional Euclidean data. |
+| scikit-learn clustering guide, `scikit-learn.org`; `sklearn/cluster/_k_means_lloyd.pyx` on GitHub (main) | Mini-batch k-means quality; PCA before k-means; duplicates in DBSCAN; k-means assignment through BLAS `gemm` (line 201). |
+
+Not reachable: Kobak and Berens 2019 (the paper behind the openTSNE example) returned a login redirect, so only the
+openTSNE page is cited for the sampling figures.
