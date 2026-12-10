@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-10T11:32:29Z"
-updated_at: "2026-12-10T12:52:17Z"
-state_rev: "sha256:41c6574bc06f0422ae41edd4bb1e2613ec86046d403a51cc08146eb922d8516f"
+updated_at: "2026-12-10T12:53:30Z"
+state_rev: "sha256:f87b8beb463a736848a54ab80ee0dc6e8e710975363b6241f01fe36302724d62"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -42,7 +42,7 @@ TBD.
 
 | Gate | Owner | Blocks | Action |
 |---|---|---|---|
-| _None._ |  |  |  |
+| [[CLU-G-0001]] | human:sarav | [[CLU-T-0012]] | Approve an 8-vCPU x86 Linux machine for the S1 kernel check and the S14 scale/parity run (name an existing box, or approve renting a Hetzner box and its spend), and confirm agents may ssh to it |
 
 ## Active work
 
@@ -54,7 +54,7 @@ TBD.
 | [[CLU-T-0006]] | ready | blocked_dependency | Wait for dependency CLU-T-0005 to reach done. |
 | [[CLU-T-0010]] | ready | blocked_dependency | Wait for dependency CLU-T-0005 to reach done. |
 | [[CLU-T-0011]] | ready | blocked_dependency | Wait for dependency CLU-T-0006 to reach done. |
-| [[CLU-T-0012]] | ready | blocked_dependency | Wait for dependency CLU-T-0011 to reach done. |
+| [[CLU-T-0012]] | ready | human:sarav | Accept, waive, or return rework for CLU-G-0001. |
 | [[CLU-T-0013]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
 | [[CLU-T-0014]] | ready | blocked_dependency | Wait for dependency CLU-T-0011 to reach done. |
 | [[CLU-T-0015]] | ready | blocked_dependency | Wait for dependency CLU-T-0012 to reach done. |
