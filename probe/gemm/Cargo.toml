@@ -1,0 +1,16 @@
+[package]
+name = "gemm-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rayon = "1"
+gemm = "0.18"
+matrixmultiply = { version = "0.3", features = ["threading"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[workspace]
