@@ -37,3 +37,7 @@ codegen-units = 1
 [[bench]]
 name = "steps"
 harness = false
+
+[[bench]]
+name = "reduce_mmap"
+harness = false

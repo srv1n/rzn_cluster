@@ -93,3 +93,37 @@ Rounds are timed from a fixed start (best of 3 runs of 1 and of 6 rounds; the di
 Target class (spec 5.1): under a second per round; met. Against scikit-learn (spec 5.4 and ruling R6, the
 2 to 4 times range): the round is 3.2 times slower, which is over 2 and so is reported to the owner, and
 under the 4 times fail line. The gap is the kernel (Accelerate BLAS against pure-Rust `matrixmultiply`).
+
+## S4: Matryoshka truncation over a memory-mapped file (10 Dec 2026)
+
+`reduce(&Vectors, &Reduction::Truncate(m), &Control)` keeps the first m values of each row and, under cosine,
+re-normalises it (in `f64`, stored as `f32`). It is one parallel sequential pass that writes the owned
+working copy. It matches a NumPy reference to 0 on the fixtures (bar 1e-6; `tests/reduce.rs`, fixture script
+`tests/reference/reduce/make_reduce.py`).
+
+### Memory at 1,000,000 x 768 (measured), and why 5M was not run
+
+Command: `cargo bench --bench reduce_mmap -- write|run ...` (`benches/reduce_mmap.rs`: `mmap` and `munmap`
+declared by the bench itself, a counting global allocator, `getrusage` max RSS). Input: a 3.07 GB raw file
+mapped read-only and truncated to 256 (working copy 1.024 GB). M1 Pro, 8 threads, load average 60 to 68
+(other projects on the machine). The file was deleted afterwards.
+
+| Measure | Result |
+|---|---|
+| Heap in use after the guards (norms, kept rows, weights: 16 bytes per row) | 0.016 GB |
+| Heap peak during the reduction pass | 1.040 GB = guards 0.016 + working copy 1.024 + 0.000 scratch |
+| Heap peak during the guards | 0.031 GB |
+| Reduction pass | 0.43 to 0.82 s (3.8 to 7.1 GB/s of input, page cache warm) |
+| Max RSS, mapping left alone | 4.14 GB: the clean file pages stay resident (3.12 GB after the guards) and add to the copy |
+| Max RSS, with a helper thread that maps the file over itself every 1 ms (drops the resident clean pages) | 1.56 to 1.70 GB: the copy plus 0.5 to 0.66 GB of input pages in flight between two drops |
+
+So the memory the crate allocates is exactly the working copy plus 16 bytes per row. The resident set is the
+copy plus whatever input pages the pass has read since the last time the caller dropped them; those pages are
+clean file pages the kernel can take back at any moment, so they are cache, not working memory. macOS ignores
+`madvise(MADV_DONTNEED)` on file pages, hence the remap in the bench. The truncation pass itself needs no scratch.
+
+The 5M x 768 case was not run: the input file is 15.36 GB and the machine has about 12 GB free disk. Arithmetic
+at 5M rows, 768 to 256: input 5e6 x 768 x 4 = 15.36 GB (mapped, not resident); working copy 5e6 x 256 x 4 =
+5.12 GB; guards 16 bytes x 5e6 = 0.08 GB held (0.16 GB at their peak). Heap peak about 5.2 GB, the same
+shape as the measured 1.04 GB at 1M (all of it scales with the row count). At the measured 4 to 7 GB/s the
+pass would take 2 to 4 s from a warm cache; a cold file is bounded by the disk read speed instead.
