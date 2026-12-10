@@ -7,7 +7,7 @@
 //! prints checksums to compare).
 //!
 //! `cargo bench --bench pipeline -- map <n> <d> [topics] [fit_cap]`   `topic_map` with a stage timeline
-//! `cargo bench --bench pipeline -- knn <n> <d> [probes:refine,...]`  `knn_graph` and sampled recall
+//! `cargo bench --bench pipeline -- knn <n> <d> [probes:refine[:pool],...]`  `knn_graph` and sampled recall
 //! `cargo bench --bench pipeline -- kmeans <n> <d> <k> <rounds>`      Lloyd rounds from the first k rows
 //! `cargo bench --bench pipeline -- hdbscan <file> [auto|exact|graph] [min_cluster_size]`
 //! `cargo bench --bench pipeline -- reduce <n> <d> <m>`                truncation of a generated n x d set
@@ -317,7 +317,8 @@ fn knn(n: usize, d: usize, grid: &str) {
     for item in grid.split(',') {
         let f: Vec<usize> = item.split(':').map(|x| x.parse().unwrap()).collect();
         let (probes, refine) = (f[0], f[1]);
-        let p = KnnParams { method: KnnMethod::Partitioned, probes, refine, ..Default::default() };
+        let pool = f.get(2).copied().unwrap_or(KnnParams::default().pool);
+        let p = KnnParams { method: KnnMethod::Partitioned, probes, refine, pool, ..Default::default() };
         let l = load();
         let base = reset_peak();
         let t = Instant::now();
@@ -326,7 +327,7 @@ fn knn(n: usize, d: usize, grid: &str) {
         let peak = PEAK.load(Relaxed) - base;
         let r = sampled_recall(&data, d, &g, 2000);
         println!(
-            "knn {n} x {d}: probes {probes} refine {refine}: {s:.2} s, heap +{:.3} GB, recall at 15 on 2,000 rows {r:.4} (load {l})",
+            "knn {n} x {d}: probes {probes} refine {refine} pool {pool}: {s:.2} s, heap +{:.3} GB, recall at 15 on 2,000 rows {r:.4} (load {l})",
             gb(peak)
         );
     }
@@ -429,7 +430,7 @@ fn main() {
     println!("threads {}", rayon::current_num_threads());
     match a.first().map(String::as_str) {
         Some("map") => map(num(1, 100_000), num(2, 768), num(3, 2000), a.get(4).and_then(|s| s.parse().ok())),
-        Some("knn") => knn(num(1, 100_000), num(2, 768), a.get(3).map_or("8:1", String::as_str)),
+        Some("knn") => knn(num(1, 100_000), num(2, 768), a.get(3).map_or("2:10", String::as_str)),
         Some("kmeans") => kmeans_rounds(num(1, 100_000), num(2, 768), num(3, 1000), num(4, 6)),
         Some("hdbscan") => hdbscan_file(&a[1], a.get(2).map_or("auto", String::as_str), num(3, 10)),
         Some("reduce") => reduce_run(num(1, 1_000_000), num(2, 768), num(3, 256)),

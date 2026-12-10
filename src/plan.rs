@@ -22,7 +22,7 @@
 //! 8. Estimated seconds from operation counts, the kernel rate and per-step constants.
 //!
 //! `bytes_per_row` and the time constants of rule 8 were measured in S14 (`docs/PERFORMANCE.md`); `min_dim`
-//! 512 comes from eval E1 (ruling R9) and `probes` 16 from eval E2. `fit_cap` keeps the owner's 1,000,000:
+//! 512 comes from eval E1 (ruling R9) and `probes` 2 from S19 (eval E2 set the recall target, 0.99). `fit_cap` keeps the owner's 1,000,000:
 //! eval E3 put every sampled fit outside the seed floor, so it gave no value to move it to; the rule 6 note
 //! says so when the default is used.
 
@@ -212,7 +212,8 @@ pub struct PlanLimits {
     pub k: usize,
     /// Rule 1: largest fit searched exactly (S3: 30,000).
     pub exact_below: usize,
-    /// Rule 1: probes of the partitioned search: 16 (eval E2, `docs/SCALE.md` section 4; S3 had 8).
+    /// Rule 1: probes of the partitioned search: 2 (S19: the search only seeds NN-Descent, which brings
+    /// recall to the 0.99 eval E2 asks for; S15 had 16 for the search alone, S3 had 8).
     pub probes: usize,
     /// Rule 2: working memory per fitted row, beyond the input and any working copy, scratch excluded
     /// (S14 on the M1 Pro, counting allocator: 579 bytes per row between 100k and 1M by 768, whose whole
@@ -237,8 +238,10 @@ pub struct PlanLimits {
     /// Rule 8: share of the calibrated kernel rate ([`calibrate`]) the kNN step's kernel work reaches
     /// (S14: 0.68 at 100k and 0.74 at 1M by 768; 0.7).
     pub kernel_efficiency: f64,
-    /// Rule 8: core-seconds per row and value of the kNN refinement pass (S14: 2.5e-7 at 1M by 768,
-    /// memory-bound; 8e-8 at 100k, where the rows stay in cache).
+    /// Rule 8: core-seconds of the kNN step's NN-Descent per row, value and squared pool entry
+    /// ([`crate::KnnParams::pool`], the default's): S19 on the x86 box, 1.8e-10 to 2.5e-10 between 200k
+    /// by 768 and 1M by 1,536, pool 48 and 64; 2.2e-10. (S14's single refinement pass was 2.5e-7 per row
+    /// and value.)
     pub refine_value_core_seconds: f64,
     /// Rule 8: core-seconds per row and value of one layout's fuzzy graph and start (S14: 5.2e-8 at
     /// 1M by 768, 4e-8 at 100k).
@@ -262,7 +265,7 @@ impl Default for PlanLimits {
         PlanLimits {
             k: 15,
             exact_below: 30_000,
-            probes: 16,
+            probes: 2,
             bytes_per_row: 600,
             reserve_bytes: 2_000_000_000,
             min_dim: 512,
@@ -270,7 +273,7 @@ impl Default for PlanLimits {
             fit_cap: 1_000_000,
             hdbscan_exact_below: 5_000,
             kernel_efficiency: 0.7,
-            refine_value_core_seconds: 2.5e-7,
+            refine_value_core_seconds: 2.2e-10,
             layout_value_core_seconds: 5e-8,
             epoch_core_seconds: 3.5e-6,
             pair_core_seconds: 4e-8,
@@ -408,13 +411,15 @@ impl Ctx<'_> {
         if !self.neighbors {
             t += if partitioned {
                 let probes = l.probes as f64 + 1.0;
-                // Kernel work: training the cells on a sample, assigning every row, each row's probe
-                // cells, and the join of each row with its own and its probed cells.
+                // Kernel work: training the cells on a sample, assigning every row (which also finds its
+                // probe cells), and the join of each row with its own and its probed cells.
                 let train = 2.0 * 10.0 * 64.0 * cells * cells * m;
-                let assign = 2.0 * 2.0 * f * cells * m;
+                let assign = 2.0 * f * cells * m;
                 let join = 2.0 * f * probes * (f / cells) * m;
-                // The refinement pass reads rows scattered over the input: memory-bound, per row and value.
-                let refine = f * m * l.refine_value_core_seconds / cores;
+                // NN-Descent: about 2 pool² dot products per row over its rounds, through small kernel
+                // calls on rows gathered from all over the input; per row, value and squared pool entry.
+                let pool = crate::knn::KnnParams::default().pool as f64;
+                let refine = f * m * pool * pool * l.refine_value_core_seconds / cores;
                 (train + assign + join) / (rate * l.kernel_efficiency) + refine
             } else {
                 2.0 * f * f * m / (rate * l.kernel_efficiency)

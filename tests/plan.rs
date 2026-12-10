@@ -360,7 +360,7 @@ fn planner_table() {
         let got = (p.reduction, p.knn, p.fit_rows, p.hdbscan, p.working_copy, p.peak_bytes, rules(&p));
         let want = (c.reduction, c.knn, c.fit, c.hdbscan, c.copy, c.peak, c.rules.clone());
         assert_eq!(got, want, "{}: notes {:#?}", c.name, p.notes);
-        assert_eq!(p.probes, 16, "{}", c.name);
+        assert_eq!(p.probes, 2, "{}", c.name);
         assert_eq!(p.seconds, None, "{}", c.name);
         // Rule 2's note carries the two numbers it compared.
         let r2 = p.notes.iter().find(|n| n.rule == 2).unwrap();

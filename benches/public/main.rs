@@ -15,8 +15,9 @@
 //! Options: `--reduce 512|256|...|int8` (Matryoshka truncation, renormalised, or the int8 working copy),
 //! `--seed S` (default 1), `--mcs N` and `--min-samples N` (default: `HdbscanParams::default()`, ruling
 //! R12: `min_cluster_size` n / 3,000 clamped to 10..100 and `min_samples` 10), `--fit-cap N`, `--terms <prefix>` (`<prefix>.terms.u32` and
-//! `<prefix>.offsets.u64` for the keywords), `--layout5`; `graph` also takes `--probes P` and `--refine R`
-//! (default: the plan's probes and `KnnParams::default().refine`, as `topic_map` uses them).
+//! `<prefix>.offsets.u64` for the keywords), `--layout5`; `graph` also takes `--probes P`, `--refine R`
+//! and `--pool K` (default: the plan's probes and `KnnParams::default()`'s refine and pool, as `topic_map`
+//! uses them), and prints the step's peak heap above the input.
 //!
 //! Files: raw `f32` with the one-line header `f32 <rows> <cols>`; labels are `i32 <rows> <cols>` (cluster
 //! id, -1 noise, -2 excluded); neighbour rows `u32 <rows> <k>` (`u32::MAX` for an excluded row).
@@ -175,6 +176,7 @@ struct Opts {
     layout5: bool,
     probes: Option<usize>,
     refine: Option<usize>,
+    pool: Option<usize>,
 }
 
 fn opts(a: &[String]) -> Opts {
@@ -189,6 +191,7 @@ fn opts(a: &[String]) -> Opts {
         layout5: a.iter().any(|x| x == "--layout5"),
         probes: get("--probes").map(|s| s.parse().unwrap()),
         refine: get("--refine").map(|s| s.parse().unwrap()),
+        pool: get("--pool").map(|s| s.parse().unwrap()),
     }
 }
 
@@ -486,19 +489,24 @@ fn graph(path: &str, out: &str, o: &Opts) {
         probes: o.probes.unwrap_or(pl.probes),
         exact_below: PlanLimits::default().exact_below,
         refine: o.refine.unwrap_or(KnnParams::default().refine),
+        pool: o.pool.unwrap_or(KnnParams::default().pool),
         ..Default::default()
     };
     let l = load();
     let t = Instant::now();
+    let base = reset_peak();
     let g = knn_graph(fv, &kp, &c).unwrap();
     println!(
-        "knn graph ({:?}, {:?}, probes {}, refine {}): {:.2} s (reduce {reduce_s:.2} s) (load {l} -> {})",
+        "knn graph ({:?}, {:?}, probes {}, refine {}, pool {}): {:.2} s (reduce {reduce_s:.2} s) (load {l} -> {}); peak heap +{:.3} GB over the {:.3} GB before it",
         pl.reduction,
         kp.method,
         kp.probes,
         kp.refine,
+        kp.pool,
         t.elapsed().as_secs_f64(),
-        load()
+        load(),
+        gb(PEAK.load(Relaxed) - base),
+        gb(base)
     );
     std::fs::create_dir_all(out).unwrap();
     save_graph(&format!("{out}/knn.u32"), &g, n);
