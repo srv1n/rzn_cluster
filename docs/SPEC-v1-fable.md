@@ -1107,3 +1107,20 @@ neighbours (`from_parts`).
 
 Not reachable: Kobak and Berens 2019 (the paper behind the openTSNE example) returned a login redirect, so only the
 openTSNE page is cited for the sampling figures.
+
+## 12. Round 3: owner rulings of 10 Dec 2026 (afternoon), recorded by the coordinator
+
+These override anything above that disagrees. "Owner" means Sarav said it; "coordinator" means it was recommended and
+the owner did not object, and can still be overruled.
+
+| # | Ruling | Source | Changes |
+|---|---|---|---|
+| R1 | The embedding model is **EmbeddingGemma 2** (`google/embeddinggemma-2`, 768 native, Matryoshka 512/256/128, text, image, video and audio in one vector space). New product indexes store 512. | Owner; backend `knowledge-indexing/findings.md` | Every eval runs on EmbeddingGemma 2 vectors. The first E1 run used EmbeddingGemma 1 by mistake and is void. |
+| R2 | **Matryoshka truncation is the reduction. PCA reduction is dropped from v1**; v1 supports Matryoshka models only. | Owner ("if Matryoshka already provides that, why do we need that") | 2.12: `Reduction::Pca` goes; S4 is truncation only. The PCA *start* of the layout (2.5) stays, it is a different thing. On the void EmbeddingGemma 1 run, truncation beat PCA at every size anyway. |
+| R3 | **The crate measures the machine itself** (total RAM, cores); the caller may pass a lower cap. | Owner | Open question 5 closed. Small per-platform code (sysctl on macOS, /proc/meminfo on Linux, GlobalMemoryStatusEx on Windows), no new dependency. |
+| R4 | **Sampling only above a threshold**: below it every row is used. Order of fallbacks when the input does not fit: full, then the cheapest reduction that stays inside the seed floor in E1, sampling last. | Owner (agreed with 2.12) | Open question 2 closed: reduce first, sample last. |
+| R5 | **Excluded rows** have no coordinates (NaN in the raw array, `None` from the accessor, null in Lance) and the `Excluded` label. | Owner ("null at least can be excluded") | Open question 4 closed. |
+| R6 | K-means is held to the 2 to 4 times range, not strict parity with scikit-learn. | Coordinator | Open question 1. |
+| R7 | Exact duplicates are collapsed in v1; E4 (near duplicates) runs early. Parenting questions are 3.6% exact duplicates ("what am I doing wrong?" 137 copies). | Coordinator, from data | Open question 3. |
+| R8 | `place` does not need a stored reduced copy: truncation is a prefix of the stored vectors. | Coordinator, follows from R2 | Open question 7 closed. |
+| P1 | **Pending: int8 working copy.** On the void EmbeddingGemma 1 run, per-dimension int8 stayed inside the seed floor (kNN recall 0.906 vs 0.908; ARI 0.56/0.80 vs floor 0.57-0.61/0.79-0.87) while truncation to 256 fell outside it (0.43/0.74), at a quarter of f32's memory. Being re-measured on EmbeddingGemma 2. If it holds, int8 enters v1 as the first fallback before truncation. It needs no second kernel: blocks are de-quantised into the f32 scratch and go through the same matrix multiply. | Coordinator, pending E1 on EmbeddingGemma 2 | 2.12's "Not in v1" for int8 is reopened. Build int8 last (after S13) so the decision can land first. |
