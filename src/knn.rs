@@ -86,6 +86,7 @@ pub struct KnnGraph {
     ids: Vec<u32>,
     dist: Vec<f32>,
     cells: Option<Vec<u32>>,
+    centroids: Option<Vec<f32>>,
     near_duplicate_of: Vec<(u32, u32)>,
     zero_distance: u64,
 }
@@ -140,6 +141,12 @@ impl KnnGraph {
     /// Cell of each node when the graph was partitioned.
     pub fn cells(&self) -> Option<&[u32]> {
         self.cells.as_deref()
+    }
+
+    /// Centroid of each cell (row-major, the input dimension, normalised rows under cosine) when the
+    /// graph was partitioned. Placing new rows (`place`) searches the cells nearest to each new row.
+    pub(crate) fn cell_centroids(&self) -> Option<&[f32]> {
+        self.centroids.as_deref()
     }
 
     /// Rows collapsed as near duplicates, with the row they were collapsed onto; sorted by row.
@@ -201,6 +208,7 @@ impl KnnGraph {
             ids: out_ids,
             dist: out_d,
             cells: None,
+            centroids: None,
             near_duplicate_of: Vec::new(),
             zero_distance: 0,
         })
@@ -264,6 +272,7 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
         ids: Vec::new(),
         dist: Vec::new(),
         cells: cells.as_ref().map(|(cl, _)| cl.cell_of.clone()),
+        centroids: cells.as_ref().map(|(cl, _)| cl.centroids.clone()),
         near_duplicate_of: Vec::new(),
         zero_distance: 0,
     };
@@ -520,6 +529,13 @@ fn exact(
         dist.extend_from_slice(&d);
     }
     Ok((ids, dist))
+}
+
+/// Partitions the kept rows of `v` into about `n_cells` cells as the partitioned graph does: the cell of
+/// each kept row and the cell centroids. For models whose graph was not partitioned (`place`).
+pub(crate) fn partition(v: &Vectors, n_cells: usize, c: &Control) -> Result<(Vec<u32>, Vec<f32>)> {
+    let cells = Cells::build(v, n_cells.clamp(1, v.n_nodes().max(1)), c)?;
+    Ok((cells.cell_of, cells.centroids))
 }
 
 /// A partition of the nodes into cells.

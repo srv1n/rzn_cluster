@@ -202,8 +202,8 @@ pub enum Label {
     Excluded,
 }
 
-const NOISE: u32 = u32::MAX - 1;
-const EXCLUDED: u32 = u32::MAX;
+pub(crate) const NOISE: u32 = u32::MAX - 1;
+pub(crate) const EXCLUDED: u32 = u32::MAX;
 
 /// One label per input row, with the members of each cluster.
 ///
@@ -283,7 +283,9 @@ impl Labels {
         Self::from_of_row(of_row, next as usize)
     }
 
-    fn from_of_row(of_row: Vec<u32>, k: usize) -> Result<Labels> {
+    /// Builds labels from one raw label per row (a cluster id below `k`, [`NOISE`] or [`EXCLUDED`]),
+    /// keeping the ids as given. `place` uses it so placed rows carry the model's cluster ids.
+    pub(crate) fn from_of_row(of_row: Vec<u32>, k: usize) -> Result<Labels> {
         let mut offsets = try_vec(k + 1, 0u32)?;
         let mut noise = Vec::new();
         for (r, &l) in of_row.iter().enumerate() {
