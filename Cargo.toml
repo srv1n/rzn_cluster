@@ -1,86 +1,35 @@
 [package]
 name = "rzn_cluster"
-version = "0.2.0"
-edition = "2021"
-rust-version = "1.70"
-
-# Package metadata
-description = "Lightweight dimensionality reduction and clustering library for high-dimensional data analysis in Rust"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Topic maps from embedding vectors: kNN graph, UMAP layout, HDBSCAN, k-means and topic trees in pure Rust, with no system libraries"
 authors = ["Sarav"]
 license = "MIT"
 readme = "README.md"
-
-# Links
-repository = "https://github.com/sarav/rzn_cluster"
-homepage = "https://github.com/sarav/rzn_cluster"
+repository = "https://github.com/srv1n/rzn_cluster"
 documentation = "https://docs.rs/rzn_cluster"
-
-# Keywords and categories for crates.io discovery
-keywords = ["clustering", "dimensionality-reduction", "umap", "machine-learning", "data-science"]
-categories = ["algorithms", "mathematics", "science"]
-
-# Additional metadata
-exclude = [
-    "examples/output/*",
-    ".gitignore",
-    ".github/*"
-]
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+keywords = ["clustering", "umap", "hdbscan", "embeddings", "knn"]
+categories = ["algorithms", "science"]
+exclude = [".github/*", "probe/*", "tests/reference/*.py"]
 
 [dependencies]
-# Core clustering dependencies
-petal-clustering = "0.8"
-petal-neighbors = "0.10"
-linfa = "0.7"
-linfa-clustering = "0.7"
+matrixmultiply = "0.3.11"
+rayon = "1.12"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
-# UMAP and dimensionality reduction
-annembed = "=0.1.3"
-hnsw_rs = "0.3"
-ndarray = { version = "0.15", features = ["rayon"] }
-ndarray-linalg = { version = "0.16", default-features = false }
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
 
-# Utilities
-thiserror = "1.0"
-rand = { version = "0.8" }
-rand_xoshiro = "0.6"
-num-traits = "0.2"
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
-# For macos
-blas-src = { version = "0.8", optional = true, features = ["accelerate"] }
+[profile.test]
+opt-level = 2
+overflow-checks = true
 
-[dev-dependencies]
-# For examples
-approx = "0.5"
-plotters = "0.3"
-rand_distr = "0.4"
-
-[features]
-default = []
-accelerate = ["blas-src", "ndarray/blas"]
-macos-accelerate = ["accelerate"]  # Alias for better clarity
-openblas-system = ["ndarray-linalg/openblas-system"]
-openblas-static = ["ndarray-linalg/openblas-static"]
-netlib-system = ["ndarray-linalg/netlib-system"]
-intel-mkl = ["ndarray-linalg/intel-mkl"]
-
-[[example]]
-name = "hdbscan_demo"
-path = "examples/hdbscan_demo.rs"
-
-[[example]]
-name = "umap_demo"
-path = "examples/umap_demo.rs"
-
-[[example]]
-name = "gmm_demo"
-path = "examples/gmm_demo.rs"
-
-[[example]]
-name = "kmeans_demo"
-path = "examples/kmeans_demo.rs"
-
-[[example]]
-name = "topic_mining_demo"
-path = "examples/topic_mining_demo.rs"
+[profile.release]
+codegen-units = 1
