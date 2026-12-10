@@ -935,3 +935,27 @@ against floors of 0.583 to 0.593 and 0.933 to 0.951). Numbers and source are in 
 `Reduction::Int8` (no parameter). `PlanLimits::int8` (default on) lets the planner choose it. `quantise(v, scales, c)`
 quantises with given scales; `MapModel::int8_scales()` returns a model's. Rule 8's estimate counts two passes over
 the input for int8 (one for the scales, one for the codes) at S14's `copy_bytes_per_second`.
+
+## S15: defaults set by evals E2 to E5 (`docs/SCALE.md`, section 4)
+
+The evals ran on the owner's 162,651 parenting questions (EmbeddingGemma 2, 768-d). Each was scored against an
+exact-kNN gold pipeline, with the seed-to-seed spread of gold as the floor. The parts' algorithms are unchanged. These
+defaults changed:
+
+- **`KnnParams::probes` and `PlanLimits::probes`: 8 to 16.** At 8 probes the graph's recall at 15 is 0.980, and every
+  pipeline seed fell below the floor on ARI (mean 0.612 against 0.662 to 0.692). At 16 (recall 0.991) the mean ARI is
+  0.671, inside the floor. The kNN step costs about a third more. The recall bar of spec 6.2 (0.90) is far too low
+  for clusters to stay inside the floor; about 0.99 is needed on this data. `PlaceParams::probes` stays 8 (not
+  measured).
+- **`StalenessThresholds::default()`: `max_placed_share` 0.02** (previously no threshold had a default). A map built
+  on the oldest half and fed newer questions in time order left the floor of a full rebuild between 2.0% and 3.9%
+  placed rows. The noise gap and distance ratio did not move with it, so they keep no default.
+
+Measured and kept:
+- `dup_eps` 0: every value tried lowered small-topic recall on real data.
+- `far_quantile` 1: lower quantiles were never better by more than 0.002 ARI.
+- `fit_cap` 1,000,000: no sampled fit, down to 50%, stayed inside the floor, so E3 gives no other value; sampling
+  stays a last resort.
+
+`min_dim` 512 came from E1 through P1. The eval harness is `benches/evals.rs` (runs, labels and maps) with
+`benches/evals.py` (scores).

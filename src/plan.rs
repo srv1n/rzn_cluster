@@ -22,9 +22,9 @@
 //! 8. Estimated seconds from operation counts, the kernel rate and per-step constants.
 //!
 //! `bytes_per_row` and the time constants of rule 8 were measured in S14 (`docs/PERFORMANCE.md`); `min_dim`
-//! 512 comes from eval E1 (ruling R9). Thresholds without a measured value yet (`fit_cap`) have provisional
-//! defaults in [`PlanLimits`]; the note of every rule that uses one at its default says so. Story S15
-//! replaces them.
+//! 512 comes from eval E1 (ruling R9) and `probes` 16 from eval E2. `fit_cap` keeps the owner's 1,000,000:
+//! eval E3 put every sampled fit outside the seed floor, so it gave no value to move it to; the rule 6 note
+//! says so when the default is used.
 
 use crate::error::{Result, invalid};
 use crate::hdbscan::HdbscanPath;
@@ -212,7 +212,7 @@ pub struct PlanLimits {
     pub k: usize,
     /// Rule 1: largest fit searched exactly (S3: 30,000).
     pub exact_below: usize,
-    /// Rule 1: probes of the partitioned search (S3: 8).
+    /// Rule 1: probes of the partitioned search: 16 (eval E2, `docs/SCALE.md` section 4; S3 had 8).
     pub probes: usize,
     /// Rule 2: working memory per fitted row, beyond the input and any working copy, scratch excluded
     /// (S14 on the M1 Pro, counting allocator: 579 bytes per row between 100k and 1M by 768, whose whole
@@ -226,7 +226,10 @@ pub struct PlanLimits {
     /// Rule 4: allow the int8 working copy, tried before truncation (ruling R9: inside the seed floor in
     /// E1). On by default.
     pub int8: bool,
-    /// Rule 6: most rows fitted; above it the rest are placed. Provisional: 1,000,000, until eval E3.
+    /// Rule 6: most rows fitted; above it the rest are placed. Default 1,000,000, the owner's threshold
+    /// (ruling R4). Eval E3 (`docs/SCALE.md`, section 4) found no sample share down to 50% inside the seed
+    /// floor on 162,651 rows, so sampling is a last resort for memory or time, never a quality-neutral
+    /// speed-up; it measured no basis for another value.
     pub fit_cap: usize,
     /// Rule 7: largest fit clustered by exact HDBSCAN: 5,000 (S14, `HdbscanParams::exact_below`; S6 and S7
     /// had 30,000).
@@ -259,7 +262,7 @@ impl Default for PlanLimits {
         PlanLimits {
             k: 15,
             exact_below: 30_000,
-            probes: 8,
+            probes: 16,
             bytes_per_row: 600,
             reserve_bytes: 2_000_000_000,
             min_dim: 512,
@@ -459,9 +462,6 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
     let _span = tracing::info_span!("plan", n, d).entered();
     let l = &h.limits;
     let def = PlanLimits::default();
-    let prov = |is_default: bool, until: &str| {
-        if is_default { format!(" (provisional until {until})") } else { String::new() }
-    };
     let ctx = Ctx { n, d, m, l, neighbors: h.has_neighbors };
     let avail = m.ram_bytes.saturating_sub(l.reserve_bytes);
     let mut notes = Vec::new();
@@ -606,7 +606,11 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
     }
 
     // Rule 6.
-    let fp = prov(l.fit_cap == def.fit_cap, "E3");
+    let fp = if l.fit_cap == def.fit_cap {
+        " (default; in eval E3 every sampled fit fell outside the seed floor)".to_string()
+    } else {
+        String::new()
+    };
     let form = if cand.int8 { format!("int8 at {dim} values") } else { format!("{dim} values") };
     if fit < n {
         let text = if fit == fit0 {

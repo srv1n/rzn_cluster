@@ -45,8 +45,9 @@ pub struct PlaceParams {
     /// Nearest cells searched for each new row besides the nearest one (models with cells only).
     pub probes: usize,
     /// A row whose nearest fitted neighbour is farther than this quantile (0 to 1) of the winning
-    /// cluster's fit-time nearest-neighbour distances is noise. The default 1 (the largest such distance)
-    /// is provisional: eval E3 sets it (spec 6.4).
+    /// cluster's fit-time nearest-neighbour distances is noise. Default 1 (the largest such distance):
+    /// in eval E3 (`docs/SCALE.md`, section 4) no lower quantile raised agreement with the full fit by
+    /// more than 0.002 ARI, and quantiles at or below 0.9 lowered it and added noise.
     pub far_quantile: f32,
     /// Epochs; `None` means a third of the fit's (`umap-learn`'s rule for `transform`).
     pub epochs: Option<usize>,
@@ -127,18 +128,30 @@ pub enum HardReason {
     Reduction,
 }
 
-/// Thresholds for [`staleness`]. None has a measured value yet (eval E5 sets them, spec 6.4), so none has
-/// a default: a measure only recommends a rebuild when the caller sets its threshold.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Thresholds for [`staleness`]; a measure only recommends a rebuild when its threshold is set. Eval E5
+/// (`docs/SCALE.md`, section 4) set the default of `max_placed_share` to 0.02; it gave no value for the
+/// other two, which stay unset.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StalenessThresholds {
-    /// Largest acceptable share of placed rows among all rows on the map.
+    /// Largest acceptable share of placed rows among all rows on the map. Default 0.02: in eval E5 (162,651
+    /// questions in post-time order, fit on the oldest half) a map with 2.0% of its rows placed still agreed
+    /// with a full rebuild inside the seed floor (ARI 0.586 to 0.605, floor 0.579 to 0.642); at 3.9% it did
+    /// not (0.541 to 0.571, floor 0.582 to 0.669), nor at any larger share measured.
     pub max_placed_share: Option<f64>,
-    /// Largest acceptable noise share of placed rows minus the noise share at fit time.
+    /// Largest acceptable noise share of placed rows minus the noise share at fit time. No default: in E5
+    /// the gap stayed between -0.063 and -0.042 while agreement fell.
     pub max_noise_gap: Option<f64>,
-    /// Largest acceptable ratio of the placed rows' mean nearest-fitted distance to the fit's.
+    /// Largest acceptable ratio of the placed rows' mean nearest-fitted distance to the fit's. No default:
+    /// in E5 the ratio stayed between 1.005 and 1.035 while agreement fell.
     pub max_distance_ratio: Option<f64>,
     /// The setup new rows come from now; a difference from the model's is a hard reason to rebuild.
     pub current: Option<ModelSetup>,
+}
+
+impl Default for StalenessThresholds {
+    fn default() -> Self {
+        StalenessThresholds { max_placed_share: Some(0.02), max_noise_gap: None, max_distance_ratio: None, current: None }
+    }
 }
 
 /// The drift measures of a model and whether to rebuild it.
@@ -153,7 +166,7 @@ pub struct Staleness {
     pub distance_ratio: f64,
     /// Set when the setup changed.
     pub hard: Option<HardReason>,
-    /// True on a hard reason or when a measure exceeds a threshold the caller set.
+    /// True on a hard reason or when a measure exceeds its threshold (when one is set).
     pub rebuild_recommended: bool,
 }
 

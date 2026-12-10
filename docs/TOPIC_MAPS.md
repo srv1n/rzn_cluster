@@ -68,9 +68,11 @@ It returns three measures and a recommendation:
 | `distance_ratio` | New rows land far from any fitted row. |
 
 A rebuild is also recommended whenever the embedding model, the metric, the input dimension or the reduction changed
-(`StalenessThresholds::current` against `MapModel::setup()`). The three thresholds have **no default**: eval E5 sets
-them (`docs/SCALE.md`, eval results). Until then the measures are reported without a verdict: choose thresholds from your own data
-and watch all three; `rebuild_recommended` is set only by thresholds you give (or a hard reason).
+(`StalenessThresholds::current` against `MapModel::setup()`). Eval E5 (`docs/SCALE.md`, section 4) set one default:
+`max_placed_share` 0.02. Past 2% placed rows, a map no longer agreed with a full rebuild within the seed floor on the
+owner's questions. The noise gap and distance ratio have no default: in E5 neither moved while agreement fell. Raise
+the share if you accept more drift between rebuilds; `rebuild_recommended` is set only by thresholds that are set (or
+a hard reason).
 After a rebuild, store the new model and start the drift total from zero.
 
 Placing is also how the engine scales: when the plan says the rows do not fit, `topic_map` fits on a sample and places
@@ -80,8 +82,8 @@ the rest (`docs/SCALE.md`).
 
 `Vectors::report()` (and `TopicMap::report.input`) lists each excluded row with its reason (`NonFinite`, `ZeroNorm`,
 `Constant`), the collapsed duplicates (`duplicate_of`: row, representative), counts per reason, and `degenerate`.
-Exact duplicates are always collapsed; near duplicates only when you set `KnnParams::dup_eps` above 0 (default 0, until
-eval E4). Posts that differ by a few characters have the same effect as exact duplicates once there are more than k of
+Exact duplicates are always collapsed; near duplicates only when you set `KnnParams::dup_eps` above 0. The default is 0:
+in eval E4 every value above 0 cost small topics on real data (`docs/SCALE.md`, section 4). Posts that differ by a few characters have the same effect as exact duplicates once there are more than k of
 them, so watch for rows whose neighbours are at distance 0 after rounding.
 
 ## Advice for noisy data

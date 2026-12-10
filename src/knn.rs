@@ -54,7 +54,9 @@ pub struct KnnParams {
     pub cells: Option<usize>,
     /// Cells per square root of the kept rows when `cells` is `None`.
     pub cell_factor: f32,
-    /// Nearest other cells searched for each row, besides its own.
+    /// Nearest other cells searched for each row, besides its own. Default 16: eval E2 (`docs/SCALE.md`,
+    /// section 4) on 162,651 real 768-d vectors put 8 probes (recall 0.980) outside the seed floor of the
+    /// exact graph and 16 (recall 0.991) at it.
     pub probes: usize,
     /// Rows within this distance of an earlier kept row are collapsed onto it (0 turns this off).
     pub dup_eps: f32,
@@ -71,7 +73,7 @@ impl Default for KnnParams {
             exact_below: 30_000,
             cells: None,
             cell_factor: 1.0,
-            probes: 8,
+            probes: 16,
             dup_eps: 0.0,
             refine: 1,
         }
