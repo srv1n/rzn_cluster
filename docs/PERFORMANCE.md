@@ -727,3 +727,28 @@ measured costs where they exist:
    per-dimension compiled loop. Reordering nodes for locality could also help; that has not been measured.
 6. **Restate the rule** against umap-learn's layout time (met by 13 to 58 times) or as a share of end-to-end
    time, instead of against the kNN step, which this story made faster.
+
+## S17: Accelerate decision (spec 4.2)
+
+**Outcome: not triggered. Apple Accelerate stays out of v1.**
+
+Spec 4.2 names one condition that would reopen the decision: a full build at 1M by 768 on Apple silicon falls in
+a slower order-of-magnitude class than the owner accepts, *and* the kernel is where the time goes. S14's numbers
+show neither part holds.
+
+- **The class is right.** The 1M by 768 `topic_map` took 237.5 s on the M1 Pro and 281.1 s on the x86 cx43.
+  The Python pipeline on the same data took more than 5,720 s on the M1 Pro. Its seeded umap-learn was stopped
+  after 94 minutes, so that figure is a lower bound. Ours is under 0.042 of it.
+- **The kernel is not where the time goes.** On the M1 Pro at 1M, the kernel-bound stages (the kNN step's
+  Partition and Neighbors) take 54.0 s of 237.5 s, about 23%. The rest is memory-bound: refinement, the fuzzy
+  graphs, the layout epochs and HDBSCAN. Accelerate on the M1's matrix unit reached 975 GFLOP/s on the k-means
+  shape, against 334 to 484 for `matrixmultiply`. Even if every kernel stage ran 3 times faster, the 1M build
+  would drop from about 238 s to about 200 s. That is the same class.
+- **The one step that is over 2 times is k-means.** It runs 3.3 to 3.6 times scikit-learn at 100k and 1.75 times
+  at 1M on the M1 Pro, against the Accelerate BLAS. That is inside the owner's 2 to 4 times range (ruling R6) and
+  is reported, not failed. On x86, with no matrix unit on either side, it is 1.12 times at 1M and 1.21 times at
+  100k. So the gap is Accelerate's hardware, not the k-means round.
+
+**What would reopen it:** the layout fix (spec 5.2's interim rule) makes the memory-bound stages several times
+faster, so the kernel becomes most of the 1M time. Or a k-means-heavy workload, such as large `fit_cap` training
+of cells, becomes the owner's main use. The seam is still `linalg::dots`.
