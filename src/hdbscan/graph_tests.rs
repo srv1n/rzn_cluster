@@ -90,7 +90,7 @@ fn fixtures() -> Vec<(String, Vec<f32>, usize)> {
 fn settings() -> [(&'static str, HdbscanParams); 3] {
     [
         ("default", HdbscanParams::default()),
-        ("m25s5", HdbscanParams { min_cluster_size: 25, min_samples: Some(5), ..Default::default() }),
+        ("m25s5", HdbscanParams { min_cluster_size: Some(25), min_samples: Some(5), ..Default::default() }),
         ("leaf", HdbscanParams { selection: Selection::Leaf, ..Default::default() }),
     ]
 }
@@ -103,7 +103,7 @@ struct Exact {
 
 fn exact(v: &Vectors, p: &HdbscanParams) -> Exact {
     let n = v.n_nodes();
-    let ms = p.min_samples.unwrap_or(p.min_cluster_size);
+    let ms = p.min_samples.unwrap_or(p.cluster_size());
     let mut x = Vec::new();
     v.gather_range(0, n, &mut x);
     let c = Control::default();
@@ -111,7 +111,7 @@ fn exact(v: &Vectors, p: &HdbscanParams) -> Exact {
     let core = mst::core_distances(&x, v.dim(), v.metric(), v.weights(), p.core_weights, ms, &tracker).unwrap();
     let edges = mst::prim(&x, v.dim(), v.metric(), &core, &tracker).unwrap();
     let weight = mst::total_weight(&edges);
-    let nodes = clusters_from_edges(v.weights(), &core, edges, p.min_cluster_size, p.selection, &c).unwrap();
+    let nodes = clusters_from_edges(v.weights(), &core, edges, p.cluster_size(), p.selection, &c).unwrap();
     Exact { nodes, weight }
 }
 
@@ -126,7 +126,7 @@ struct Bar {
 }
 
 fn bar(v: &Vectors, e: &Exact, p: &HdbscanParams, k: Option<usize>, knn: KnnMethod) -> Bar {
-    let ms = p.min_samples.unwrap_or(p.min_cluster_size);
+    let ms = p.min_samples.unwrap_or(p.cluster_size());
     let p = HdbscanParams { graph_neighbors: k, graph_knn: knn, ..p.clone() };
     let k = neighbors_for(&p, ms, v.n_nodes());
     let g = graph_nodes(v, ms, k, &p, &Control::default()).unwrap();
@@ -178,7 +178,7 @@ fn neighbor_sweep() {
         let v = Vectors::new(&x, d, Metric::Euclidean).unwrap();
         for (tag, p) in settings() {
             let e = exact(&v, &p);
-            let ms = p.min_samples.unwrap_or(p.min_cluster_size);
+            let ms = p.min_samples.unwrap_or(p.cluster_size());
             let mut line = format!("SWEEP {name} {tag}:");
             for f in 1..=4 {
                 let b = bar(&v, &e, &p, Some(f * ms), KnnMethod::Exact);
@@ -203,7 +203,7 @@ fn join_experiment() {
     for (name, x, d) in fixtures() {
         let v = Vectors::new(&x, d, Metric::Euclidean).unwrap();
         for (tag, p) in settings() {
-            let ms = p.min_samples.unwrap_or(p.min_cluster_size);
+            let ms = p.min_samples.unwrap_or(p.cluster_size());
             let n = v.n_nodes();
             let c = Control::default();
             let mut xs = Vec::new();
@@ -211,8 +211,7 @@ fn join_experiment() {
             let tracker = c.tracker(crate::control::Stage::SpanningTree, 1);
             let core = mst::core_distances(&xs, d, v.metric(), v.weights(), p.core_weights, ms, &tracker).unwrap();
             let prim = mst::prim(&xs, d, v.metric(), &core, &tracker).unwrap();
-            let ex =
-                clusters_from_edges(v.weights(), &core, prim.clone(), p.min_cluster_size, p.selection, &c).unwrap();
+            let ex = clusters_from_edges(v.weights(), &core, prim.clone(), p.cluster_size(), p.selection, &c).unwrap();
             let (le, _) = Labels::from_nodes(&v, &ex.labels).unwrap();
             let k = neighbors_for(&p, ms, n);
             let g = knn_graph(&v, &KnnParams { k, ..Default::default() }, &c).unwrap();
@@ -224,7 +223,7 @@ fn join_experiment() {
             }
             let (forest, pieces) = kruskal(n, edges.clone()).unwrap();
             let score = |f: Vec<Edge>| {
-                let r = clusters_from_edges(v.weights(), &core, f, p.min_cluster_size, p.selection, &c).unwrap();
+                let r = clusters_from_edges(v.weights(), &core, f, p.cluster_size(), p.selection, &c).unwrap();
                 let (l, _) = Labels::from_nodes(&v, &r.labels).unwrap();
                 (compare(&le, &l).unwrap().ari, l.n_clusters())
             };

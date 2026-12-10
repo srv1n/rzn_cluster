@@ -89,10 +89,13 @@ impl CoreWeights {
 /// HDBSCAN parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HdbscanParams {
-    /// Smallest cluster, counted by weight. At least 2.
-    pub min_cluster_size: usize,
+    /// Smallest cluster, counted by weight. At least 2. `None` (the default) scales with the input (ruling
+    /// R12): `round(n / 3,000)` clamped to 10..=100, with n the rows clustered (kept rows, duplicates
+    /// counted), so 10 up to 31,499 rows and 54 at 163,000. See [`HdbscanParams::resolve`].
+    pub min_cluster_size: Option<usize>,
     /// Weighted neighbour count for the core distance, the point itself included (as in
-    /// `sklearn.cluster.HDBSCAN`); `None` means `min_cluster_size`.
+    /// `sklearn.cluster.HDBSCAN`). `None` means 10 when `min_cluster_size` is also `None` (ruling R12), and
+    /// `min_cluster_size` when that is given (the `hdbscan` library's rule).
     pub min_samples: Option<usize>,
     /// Cluster selection rule.
     pub selection: Selection,
@@ -114,7 +117,7 @@ pub struct HdbscanParams {
 impl Default for HdbscanParams {
     fn default() -> Self {
         HdbscanParams {
-            min_cluster_size: 10,
+            min_cluster_size: None,
             min_samples: None,
             selection: Selection::ExcessOfMass,
             path: HdbscanPath::Auto,
@@ -143,12 +146,54 @@ pub struct Clustering {
     pub spanning_tree_weight: f64,
 }
 
-/// Checks the parameters against the kept rows' `weights`; returns `min_samples`.
-pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> {
-    if p.min_cluster_size < 2 {
+/// Default `min_samples` when neither it nor `min_cluster_size` is given (ruling R12).
+pub(crate) const DEFAULT_MIN_SAMPLES: usize = 10;
+
+/// Rows per unit of the default `min_cluster_size` (ruling R12).
+const ROWS_PER_SIZE: u64 = 3_000;
+
+/// Bounds of the default `min_cluster_size` (ruling R12).
+const DEFAULT_SIZE_MIN: u64 = 10;
+const DEFAULT_SIZE_MAX: u64 = 100;
+
+impl HdbscanParams {
+    /// `min_cluster_size` of parameters that [`hdbscan`] has resolved (internal steps run on those).
+    pub(crate) fn cluster_size(&self) -> usize {
+        self.min_cluster_size.unwrap_or(DEFAULT_SIZE_MIN as usize)
+    }
+
+    /// The `(min_cluster_size, min_samples)` used on `rows` rows (the kept rows' total weight): an explicit
+    /// value always wins; `min_cluster_size` defaults to `round(rows / 3,000)` clamped to 10..=100, and
+    /// `min_samples` to 10 with it, or to an explicit `min_cluster_size` (ruling R12).
+    ///
+    /// ```
+    /// use rzn_cluster::HdbscanParams;
+    /// let auto = HdbscanParams::default();
+    /// assert_eq!(auto.resolve(5_000), (10, 10));
+    /// assert_eq!(auto.resolve(162_651), (54, 10));
+    /// assert_eq!(auto.resolve(5_000_000), (100, 10));
+    /// let given = HdbscanParams { min_cluster_size: Some(25), ..Default::default() };
+    /// assert_eq!(given.resolve(162_651), (25, 25));
+    /// ```
+    pub fn resolve(&self, rows: u64) -> (usize, usize) {
+        match self.min_cluster_size {
+            Some(m) => (m, self.min_samples.unwrap_or(m)),
+            None => {
+                let m = (rows.saturating_add(ROWS_PER_SIZE / 2) / ROWS_PER_SIZE)
+                    .clamp(DEFAULT_SIZE_MIN, DEFAULT_SIZE_MAX) as usize;
+                (m, self.min_samples.unwrap_or(DEFAULT_MIN_SAMPLES))
+            }
+        }
+    }
+}
+
+/// Checks the parameters against the kept rows' `weights`; returns `(min_cluster_size, min_samples)`.
+pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<(usize, usize)> {
+    if p.min_cluster_size.is_some_and(|m| m < 2) {
         return invalid("min_cluster_size", "must be at least 2");
     }
-    let min_samples = p.min_samples.unwrap_or(p.min_cluster_size);
+    let rows: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+    let (min_cluster_size, min_samples) = p.resolve(rows);
     if min_samples == 0 {
         return invalid("min_samples", "must be at least 1");
     }
@@ -168,7 +213,7 @@ pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> 
     if (min_samples as u64) > total {
         return Err(Error::TooFewPoints { need: min_samples, got: total.min(usize::MAX as u64) as usize });
     }
-    Ok(min_samples)
+    Ok((min_cluster_size, min_samples))
 }
 
 /// HDBSCAN over the kept rows of `points`, weighted by duplicate counts.
@@ -185,7 +230,7 @@ pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> 
 ///     data.extend_from_slice(&[t, 0.0, 10.0 + t, 10.0]);
 /// }
 /// let v = Vectors::new(&data, 2, Metric::Euclidean).unwrap();
-/// let p = HdbscanParams { min_cluster_size: 5, ..Default::default() };
+/// let p = HdbscanParams { min_cluster_size: Some(5), ..Default::default() };
 /// let c = hdbscan(&v, &p, &Control::default()).unwrap();
 /// assert_eq!(c.labels.n_clusters(), 2);
 /// assert_eq!(c.labels.get(0), Label::Cluster(0));
@@ -194,16 +239,16 @@ pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> 
 pub fn hdbscan(points: &Vectors, p: &HdbscanParams, c: &Control) -> Result<Clustering> {
     let n = points.n_nodes();
     let weights = points.weights();
-    let min_samples = check_params(p, weights)?;
+    let (min_cluster_size, min_samples) = check_params(p, weights)?;
+    // Internal steps read the resolved values from here on.
+    let p = &HdbscanParams { min_cluster_size: Some(min_cluster_size), min_samples: Some(min_samples), ..p.clone() };
     let d = points.dim();
     let use_graph = match p.path {
         HdbscanPath::Exact => false,
         HdbscanPath::Graph => true,
         HdbscanPath::Auto => n > p.exact_below,
     };
-    let _span =
-        tracing::info_span!("hdbscan", n, d, min_cluster_size = p.min_cluster_size, min_samples, graph = use_graph)
-            .entered();
+    let _span = tracing::info_span!("hdbscan", n, d, min_cluster_size, min_samples, graph = use_graph).entered();
     let start = std::time::Instant::now();
     c.check()?;
     let (nodes, spanning_tree_weight, components) = if use_graph {
@@ -254,7 +299,7 @@ pub(crate) fn exact_nodes(
     };
     tracker.finish();
     let weight = mst::total_weight(&edges);
-    let nodes = tree::clusters_from_edges(weights, &core, edges, p.min_cluster_size, p.selection, c)?;
+    let nodes = tree::clusters_from_edges(weights, &core, edges, p.cluster_size(), p.selection, c)?;
     Ok((nodes, weight))
 }
 

@@ -95,7 +95,7 @@ pub(crate) fn graph_nodes(
     tracker.finish();
     let weight = super::mst::total_weight(&forest);
     tracing::debug!(n, components, weight, "graph spanning forest");
-    let nodes = clusters_from_edges(weights, &core, forest, p.min_cluster_size, p.selection, c)?;
+    let nodes = clusters_from_edges(weights, &core, forest, p.cluster_size(), p.selection, c)?;
     Ok(GraphResult { nodes, weight, components })
 }
 

@@ -295,7 +295,8 @@ fn saved_int8_model_places_identically() {
     let lp = LayoutParams { epochs: Some(60), ..Default::default() };
     let map = layout(&fv, &g, &lp, &c).unwrap();
     let cl =
-        hdbscan(&map.as_vectors().unwrap(), &HdbscanParams { min_cluster_size: 10, ..Default::default() }, &c).unwrap();
+        hdbscan(&map.as_vectors().unwrap(), &HdbscanParams { min_cluster_size: Some(10), ..Default::default() }, &c)
+            .unwrap();
     let mp = ModelParams { layout: lp, reduction: Reduction::Int8, ..Default::default() };
     let model = MapModel::new(&fv, &g, &map, &cl.labels, &cl.strength, &mp, &c).unwrap();
     assert_eq!(model.int8_scales(), Some(r.scales()));
@@ -363,7 +364,7 @@ fn format_1_models_still_load() {
     let g = knn_graph(&v, &KnnParams { k: 8, ..Default::default() }, &c).unwrap();
     let lp = LayoutParams { epochs: Some(40), ..Default::default() };
     let map = layout(&v, &g, &lp, &c).unwrap();
-    let cl = hdbscan(&v, &HdbscanParams { min_cluster_size: 10, ..Default::default() }, &c).unwrap();
+    let cl = hdbscan(&v, &HdbscanParams { min_cluster_size: Some(10), ..Default::default() }, &c).unwrap();
     let model =
         MapModel::new(&v, &g, &map, &cl.labels, &cl.strength, &ModelParams { layout: lp, ..Default::default() }, &c)
             .unwrap();

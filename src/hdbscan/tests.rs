@@ -40,7 +40,7 @@ fn settings() -> Vec<HdbscanParams> {
     let all = CoreWeights::All;
     vec![
         HdbscanParams { core_weights: all, ..Default::default() },
-        HdbscanParams { min_cluster_size: 25, min_samples: Some(5), core_weights: all, ..Default::default() },
+        HdbscanParams { min_cluster_size: Some(25), min_samples: Some(5), core_weights: all, ..Default::default() },
         HdbscanParams { selection: Selection::Leaf, core_weights: all, ..Default::default() },
     ]
 }
@@ -72,7 +72,7 @@ fn duplicate_weights_match_uncollapsed_rows() {
         let v = Vectors::new(&expanded, d, Metric::Euclidean).unwrap();
         assert_eq!(v.report().kept as usize, n, "{name}: every original row is kept once");
         for p in settings() {
-            let ms = p.min_samples.unwrap_or(p.min_cluster_size);
+            let ms = p.min_samples.unwrap_or(p.cluster_size());
             let (raw, raw_weight) =
                 exact_nodes(&expanded, d, Metric::Euclidean, &vec![1; rows], ms, &p, &Control::default()).unwrap();
             let want = canonical(raw.labels.iter().copied());
@@ -114,7 +114,7 @@ fn hierarchy_independent_of_edge_order_and_tree() {
     let n = 400;
     let x = &x[..n * d];
     let w = vec![1u32; n];
-    let p = HdbscanParams { min_cluster_size: 8, ..Default::default() };
+    let p = HdbscanParams { min_cluster_size: Some(8), ..Default::default() };
     let control = Control::default();
     let tracker = control.tracker(crate::control::Stage::SpanningTree, 1);
     let core = mst::core_distances(x, d, Metric::Euclidean, &w, CoreWeights::All, 8, &tracker).unwrap();

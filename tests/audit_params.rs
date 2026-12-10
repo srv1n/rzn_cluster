@@ -97,11 +97,17 @@ fn parameters_at_zero_and_maximum_are_errors_not_panics() {
         ("cluster space = map", TopicMapParams { cluster_space: ClusterSpace::Map, ..base.clone() }),
         (
             "min_cluster_size 0",
-            TopicMapParams { hdbscan: HdbscanParams { min_cluster_size: 0, ..Default::default() }, ..base.clone() },
+            TopicMapParams {
+                hdbscan: HdbscanParams { min_cluster_size: Some(0), ..Default::default() },
+                ..base.clone()
+            },
         ),
         (
             "min_cluster_size max",
-            TopicMapParams { hdbscan: HdbscanParams { min_cluster_size: max, ..Default::default() }, ..base.clone() },
+            TopicMapParams {
+                hdbscan: HdbscanParams { min_cluster_size: Some(max), ..Default::default() },
+                ..base.clone()
+            },
         ),
         (
             "min_samples 0",
@@ -384,7 +390,7 @@ fn step_parameters_at_zero_and_maximum() {
             Box::new(|| {
                 dbg(hdbscan(
                     &pts,
-                    &HdbscanParams { min_cluster_size: 0, min_samples: Some(0), ..Default::default() },
+                    &HdbscanParams { min_cluster_size: Some(0), min_samples: Some(0), ..Default::default() },
                     &c,
                 ))
             }),
@@ -394,7 +400,7 @@ fn step_parameters_at_zero_and_maximum() {
             Box::new(|| {
                 dbg(hdbscan(
                     &pts,
-                    &HdbscanParams { min_cluster_size: max, min_samples: Some(max), ..Default::default() },
+                    &HdbscanParams { min_cluster_size: Some(max), min_samples: Some(max), ..Default::default() },
                     &c,
                 ))
             }),
@@ -417,7 +423,7 @@ fn step_parameters_at_zero_and_maximum() {
                     &HdbscanParams {
                         path: HdbscanPath::Graph,
                         graph_neighbors: Some(0),
-                        min_cluster_size: 2,
+                        min_cluster_size: Some(2),
                         min_samples: Some(1),
                         ..Default::default()
                     },

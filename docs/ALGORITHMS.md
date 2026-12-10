@@ -250,7 +250,8 @@ The exact path (formerly S6):
   distance. `mst::core_of` gives a weighted core distance from a sorted neighbour list, and `finish` maps
   node results to rows.
 - Same definitions as `sklearn.cluster.HDBSCAN`: `min_samples` counts the point itself (the `hdbscan`
-  library's value plus 1) and defaults to `min_cluster_size` (default 10); excess of mass keeps a cluster
+  library's value plus 1) and defaults to `min_cluster_size` when that is given (ruling R12 sets both defaults
+  otherwise; see Parameters); excess of mass keeps a cluster
   unless its children's summed stability is strictly larger; leaf selection takes the leaves of the
   condensed tree; the root is never selected (no `allow_single_cluster`, no `cluster_selection_epsilon`).
 - Weights: core distance is the first distance at which the cumulative weight, the node's own included,
@@ -383,10 +384,16 @@ the result no longer equals HDBSCAN on the uncollapsed rows; callers who need th
 
 ### Parameters
 
-`HdbscanParams { min_cluster_size: 10, min_samples: None (min_cluster_size), selection: ExcessOfMass, path: Auto,
+`HdbscanParams { min_cluster_size: None, min_samples: None, selection: ExcessOfMass, path: Auto,
 exact_below: 30,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
-core_weights: OwnOnce }`. The choices of the clustering space, of excess of mass, of `min_cluster_size` and of
-`CoreWeights` are measured below.
+core_weights: OwnOnce }`. Unset sizes follow ruling R12 (`HdbscanParams::resolve`): `min_cluster_size` is
+`round(n / 3,000)` clamped to 10..=100, n the clustered rows with duplicates counted (10 up to 31,499 rows, 54
+at 162,651, 100 from 298,500), and `min_samples` is 10; an explicit `min_cluster_size` with no `min_samples`
+keeps the library rule (`min_samples` = `min_cluster_size`); an explicit value always wins. In `topic_map` n
+is the fitted rows (the sample, when the plan samples). The owner's measurement behind R12: at 50 / 10 the
+crate gives 501 clusters and 30.1% noise on the 163k parenting questions, against about 550 in the Python
+pipeline at the same settings; at the old default of 10 it gave 1,871. The choices of the clustering space, of
+excess of mass, of `min_cluster_size` and of `CoreWeights` are measured below.
 
 ### Measurements
 
@@ -437,8 +444,8 @@ Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
   agrees less with the original vectors; its clustered rows are slightly more reproducible. **Excess of mass
   stays the default.**
 - Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
-  noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
-  tree from these clusters; whether it should scale with n is left to the planner with the rule above.
+  noise near 25. S7 kept 10 as the default (BERTopic's, spec 2.6); ruling R12 has since made it scale with n
+  (Parameters above).
 
 
 ## 8. Centroids and topic tree (`tree.rs`, spec 2.7)
@@ -812,7 +819,8 @@ own placement `Drift`.
   the next run starts. Copying the sample reports `Reduce`, placing the rest reports `Place` in rows.
 - S7's note on the layout kNN's refinement pass (quadratic in k): left as is. `HdbscanParams` has no knob for
   the graph path's `refine`, changing it means editing `hdbscan/` and re-running the graph-path bar, and at
-  the pipeline default (`min_cluster_size` 10, k = 20) the whole call took 1.2 s on 160,837 rows in S7.
+  the S7 pipeline default (`min_cluster_size` 10, k = 20) the whole call took 1.2 s on 160,837 rows in S7
+  (ruling R12's default at that size, 54 / 10, also gives k = 20).
 
 **Control audit (spec 6.3), `tests/audit.rs`.** Every public function that takes a `Control` (k-means, both
 kNN paths and the near-duplicate repair, `reduce`, `layout` with both optimisers, both HDBSCAN paths,

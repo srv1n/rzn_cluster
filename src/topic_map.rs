@@ -43,7 +43,8 @@ pub struct TopicMapParams<'g> {
     pub map: LayoutParams,
     /// Where HDBSCAN runs.
     pub cluster_space: ClusterSpace,
-    /// HDBSCAN. Its `path` comes from the plan (rule 7).
+    /// HDBSCAN. Its `path` comes from the plan (rule 7). Unset `min_cluster_size` and `min_samples` scale
+    /// with the fitted rows (ruling R12, [`HdbscanParams::resolve`]); values you set are used as they are.
     pub hdbscan: HdbscanParams,
     /// Node counts of the tree levels above the clusters, most first.
     pub level_sizes: Vec<usize>,
@@ -183,7 +184,7 @@ fn validate(v: &Vectors, p: &TopicMapParams) -> Result<()> {
     if let ClusterSpace::Layout(lp) = &p.cluster_space {
         lp.validate()?;
     }
-    if p.hdbscan.min_cluster_size < 2 {
+    if p.hdbscan.min_cluster_size.is_some_and(|m| m < 2) {
         return invalid("hdbscan.min_cluster_size", "must be at least 2");
     }
     if p.hdbscan.min_samples == Some(0) {

@@ -306,7 +306,7 @@ fn too_little_weight_for_a_cluster_is_all_noise() {
     let (data, _) = common::mixture(40, 8, 3, 0.2, 2);
     let v = Vectors::new(&data, 8, Metric::Euclidean).unwrap();
     let mut p = params();
-    p.hdbscan.min_cluster_size = 100;
+    p.hdbscan.min_cluster_size = Some(100);
     let tm = topic_map(&v, &p, &Control::default()).unwrap();
     assert_eq!(tm.report.input.degenerate, None);
     assert_eq!(tm.clustering.labels.n_clusters(), 0);

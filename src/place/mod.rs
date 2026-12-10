@@ -254,7 +254,7 @@ pub(crate) fn merged_report(raw: &InputReport, work: &InputReport) -> InputRepor
 /// let g = knn_graph(&v, &KnnParams { k: 5, ..Default::default() }, &c).unwrap();
 /// let lp = LayoutParams { epochs: Some(30), ..Default::default() };
 /// let map = layout(&v, &g, &lp, &c).unwrap();
-/// let clusters = hdbscan(&v, &HdbscanParams { min_cluster_size: 5, ..Default::default() }, &c).unwrap();
+/// let clusters = hdbscan(&v, &HdbscanParams { min_cluster_size: Some(5), ..Default::default() }, &c).unwrap();
 /// let mp = ModelParams { layout: lp, ..Default::default() };
 /// let model = MapModel::new(&v, &g, &map, &clusters.labels, &clusters.strength, &mp, &c).unwrap();
 /// let new = Vectors::new(&[1.5, 2.5, 52.0, 53.0], 2, Metric::Euclidean).unwrap();
