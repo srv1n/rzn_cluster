@@ -3,8 +3,10 @@
 //! Mutual reachability of nodes a and b is `max(core(a), core(b), dist(a, b))`. The core distance of a
 //! node is the smallest distance r at which the weights of the nodes within r, its own weight included,
 //! reach `min_samples`: the `min_samples`-th nearest neighbour counted with the point itself, as in
-//! `sklearn.cluster.HDBSCAN`, where a node of weight w stands for w rows at distance 0.
+//! `sklearn.cluster.HDBSCAN`, where a node of weight w stands for w rows at distance 0 (under
+//! [`CoreWeights::All`]; the other rules count fewer of a node's own copies).
 
+use super::CoreWeights;
 use super::tree::Edge;
 use crate::control::Tracker;
 use crate::data::Metric;
@@ -75,17 +77,19 @@ pub(crate) fn core_of(
 
 /// Core distance of every node of `x` (n rows of `dim`, as gathered), by a plain loop over all pairs.
 /// The caller has checked that the weights sum to at least `min_samples`.
+/// `rule` says how the weights count (see [`CoreWeights`]).
 pub(crate) fn core_distances(
     x: &[f32],
     dim: usize,
     metric: Metric,
     weights: &[u32],
+    rule: CoreWeights,
     min_samples: usize,
     tracker: &Tracker,
 ) -> Result<Vec<f32>> {
     match metric {
-        Metric::Euclidean => core_with::<Euclid>(x, dim, weights, min_samples, tracker),
-        Metric::Cosine => core_with::<Cos>(x, dim, weights, min_samples, tracker),
+        Metric::Euclidean => core_with::<Euclid>(x, dim, weights, rule, min_samples, tracker),
+        Metric::Cosine => core_with::<Cos>(x, dim, weights, rule, min_samples, tracker),
     }
 }
 
@@ -93,6 +97,7 @@ fn core_with<D: Dist>(
     x: &[f32],
     dim: usize,
     weights: &[u32],
+    rule: CoreWeights,
     min_samples: usize,
     tracker: &Tracker,
 ) -> Result<Vec<f32>> {
@@ -103,7 +108,7 @@ fn core_with<D: Dist>(
         let mut ds = Vec::new();
         for (r, slot) in out.iter_mut().enumerate() {
             let i = chunk * ROWS + r;
-            let wi = weights[i] as usize;
+            let wi = rule.own(weights[i]) as usize;
             if wi >= min_samples {
                 *slot = 0.0;
                 continue;
@@ -121,9 +126,11 @@ fn core_with<D: Dist>(
                 }
             }
             // Ranking by raw value keeps the multiset of the k smallest distances, so the result is the same.
-            let list = ds.iter().zip(&ids).map(|(&d, &j)| (D::finish(d), weights[j as usize]));
-            // Every other node is listed when k = n - 1, and their weights reach min_samples.
-            *slot = core_of(weights[i], list, min_samples).ok_or(Error::TooFewPoints { need: min_samples, got: n })?;
+            let list = ds.iter().zip(&ids).map(|(&d, &j)| (D::finish(d), rule.neighbor(weights[j as usize])));
+            // Every other node is listed when k = n - 1, and their weights reach min_samples (checked by
+            // the caller under the same rule).
+            *slot = core_of(rule.own(weights[i]), list, min_samples)
+                .ok_or(Error::TooFewPoints { need: min_samples, got: n })?;
         }
         tracker.step(out.len() as u64)
     })?;

@@ -2,9 +2,9 @@
 //!
 //! The v1 rewrite is specified in `docs/SPEC-v1-fable.md` and lands story by story. Available so far:
 //! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, and the steps:
-//! [`kmeans`], [`knn_graph`], [`reduce`] (Matryoshka truncation), exact [`hdbscan`], [`segment`], [`compare`],
-//! [`keywords`], [`layout`], [`centroids`], [`topic_tree`], [`representatives`], and placing new rows on a
-//! fitted map with [`place`] and [`staleness`].
+//! [`kmeans`], [`knn_graph`], [`reduce`] (Matryoshka truncation), [`hdbscan`] (exact and graph paths),
+//! [`segment`], [`compare`], [`keywords`], [`layout`], [`centroids`], [`topic_tree`], [`representatives`], and
+//! placing new rows on a fitted map with [`place`] and [`staleness`].
 
 // Parts of the foundation that the next stories (k-means, kNN) call are not used yet.
 #![allow(dead_code)]
@@ -33,7 +33,7 @@ pub use data::{Label, Labels, Metric, Vectors};
 pub use describe::{RepresentativeParams, representatives};
 pub use error::{Error, Result};
 pub use guard::{Degenerate, InputReport, Reason, ReasonCounts};
-pub use hdbscan::{Clustering, HdbscanParams, Selection, hdbscan};
+pub use hdbscan::{Clustering, CoreWeights, HdbscanParams, HdbscanPath, Selection, hdbscan};
 pub use keywords::{Keyword, KeywordParams, TermDocs, TermIds, keywords};
 pub use kmeans::{KMeansFit, KMeansParams, kmeans};
 pub use knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};

@@ -4,23 +4,32 @@
 //!
 //! - [`mst`]: core distances and the spanning tree of mutual-reachability distance. The exact path is
 //!   Prim's algorithm over all pairs: O(n²) time, O(n) memory.
+//! - [`graph`]: the graph path for large n: core distances from a kNN graph of the points, Kruskal over
+//!   the graph's edges; [`join`] joins the pieces the graph leaves apart at their exact distance.
 //! - [`tree`]: from spanning-tree edges to labels: the single-linkage hierarchy, condensing with
 //!   `min_cluster_size`, stability, excess-of-mass or leaf selection, membership strengths and
 //!   persistence. A graph path builds its own edges and reuses this part unchanged.
 //!
-//! Every kept row carries a weight (1 plus the rows collapsed onto it). Core distance counts neighbours by
-//! weight and cluster sizes are sums of weights, so the result equals exact HDBSCAN on the uncollapsed rows.
-//! Merges at equal distance are taken together (see [`tree`]), which is what makes that equality exact.
+//! Every kept row carries a weight (1 plus the rows collapsed onto it). Cluster sizes are sums of weights.
+//! How weights count in core distances is [`CoreWeights`]: by default a node's own copies count once
+//! ([`CoreWeights::OwnOnce`]); with [`CoreWeights::All`] the result equals exact HDBSCAN on the uncollapsed
+//! rows (merges at equal distance are taken together, see [`tree`], which is
+//! what makes that equality exact).
 
+pub(crate) mod graph;
+pub(crate) mod join;
 pub(crate) mod mst;
 pub(crate) mod tree;
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod tests;
 
 use crate::control::{Control, Stage};
 use crate::data::{Labels, Metric, Vectors};
 use crate::error::{Error, Result, invalid, try_vec};
+use crate::knn::KnnMethod;
 
 /// How clusters are chosen from the condensed tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +39,51 @@ pub enum Selection {
     ExcessOfMass,
     /// The leaves of the condensed tree: many small, homogeneous clusters.
     Leaf,
+}
+
+/// How the spanning tree is built (spec 2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdbscanPath {
+    /// Exact up to `exact_below` kept rows, the graph path above.
+    Auto,
+    /// Prim's algorithm over all pairs: exact, O(n²) time.
+    Exact,
+    /// Kruskal over the edges of a kNN graph of the points; pieces the graph leaves apart are joined at
+    /// their exact nearest mutual-reachability distance.
+    Graph,
+}
+
+/// How the weights of collapsed duplicates count in core distances. Cluster sizes always count every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreWeights {
+    /// Every row counts, a node's own copies included: the result equals exact HDBSCAN on the uncollapsed
+    /// rows. A node with at least `min_samples` copies has core distance 0, so its cluster has infinite
+    /// stability and excess of mass breaks up every cluster above it.
+    All,
+    /// A node's own copies count as one row for its own core distance; its neighbours' copies count in
+    /// full. A repeated row is as dense as its surroundings, and its copies still weigh in cluster sizes and
+    /// stability.
+    OwnOnce,
+    /// Core distances over distinct points: no copies count, own or neighbours'.
+    Distinct,
+}
+
+impl CoreWeights {
+    /// The weight a node's own copies carry in its core distance.
+    pub(crate) fn own(self, w: u32) -> u32 {
+        match self {
+            CoreWeights::All => w,
+            CoreWeights::OwnOnce | CoreWeights::Distinct => 1,
+        }
+    }
+
+    /// The weight a neighbour carries in a node's core distance.
+    pub(crate) fn neighbor(self, w: u32) -> u32 {
+        match self {
+            CoreWeights::All | CoreWeights::OwnOnce => w,
+            CoreWeights::Distinct => 1,
+        }
+    }
 }
 
 /// HDBSCAN parameters.
@@ -42,11 +96,33 @@ pub struct HdbscanParams {
     pub min_samples: Option<usize>,
     /// Cluster selection rule.
     pub selection: Selection,
+    /// Exact or graph path.
+    pub path: HdbscanPath,
+    /// With [`HdbscanPath::Auto`], the largest number of kept rows clustered exactly (planner rule 7).
+    pub exact_below: usize,
+    /// Neighbours per point on the graph path; `None` means twice `min_samples`. At least
+    /// `min_samples - 1`.
+    pub graph_neighbors: Option<usize>,
+    /// How the graph path builds its kNN graph (exact up to the kNN step's own `exact_below`, partitioned
+    /// above, with [`KnnMethod::Auto`]).
+    pub graph_knn: KnnMethod,
+    /// How duplicate weights count in core distances; [`CoreWeights::OwnOnce`] by default (measured in
+    /// `docs/ALGORITHMS.md`, S7).
+    pub core_weights: CoreWeights,
 }
 
 impl Default for HdbscanParams {
     fn default() -> Self {
-        HdbscanParams { min_cluster_size: 10, min_samples: None, selection: Selection::ExcessOfMass }
+        HdbscanParams {
+            min_cluster_size: 10,
+            min_samples: None,
+            selection: Selection::ExcessOfMass,
+            path: HdbscanPath::Auto,
+            exact_below: 30_000,
+            graph_neighbors: None,
+            graph_knn: KnnMethod::Auto,
+            core_weights: CoreWeights::OwnOnce,
+        }
     }
 }
 
@@ -62,12 +138,13 @@ pub struct Clustering {
     /// Per cluster, in label order: the cluster's stability divided by its size times the largest finite
     /// density level in the tree (`cluster_persistence_` of the `hdbscan` library), in [0, 1].
     pub persistence: Vec<f32>,
-    /// Total mutual-reachability weight of the spanning tree, edges at infinite distance left out.
+    /// Total mutual-reachability weight of the spanning tree (on the graph path, of the spanning forest of
+    /// the kNN graph), edges at infinite distance left out.
     pub spanning_tree_weight: f64,
 }
 
-/// Checks the parameters against `n` kept rows of total weight `total`; returns `min_samples`.
-pub(crate) fn check_params(p: &HdbscanParams, n: usize, total: u64) -> Result<usize> {
+/// Checks the parameters against the kept rows' `weights`; returns `min_samples`.
+pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<usize> {
     if p.min_cluster_size < 2 {
         return invalid("min_cluster_size", "must be at least 2");
     }
@@ -75,19 +152,30 @@ pub(crate) fn check_params(p: &HdbscanParams, n: usize, total: u64) -> Result<us
     if min_samples == 0 {
         return invalid("min_samples", "must be at least 1");
     }
+    if let Some(k) = p.graph_neighbors {
+        if k + 1 < min_samples {
+            return invalid("graph_neighbors", "must be at least min_samples - 1");
+        }
+    }
+    let n = weights.len();
     if n < 2 {
         return Err(Error::TooFewPoints { need: 2, got: n });
     }
+    // The most weight any node can see in its core distance: its own (as counted) plus every other node's.
+    let r = p.core_weights;
+    let others: u64 = weights.iter().map(|&w| r.neighbor(w) as u64).sum();
+    let total = weights.iter().map(|&w| others - r.neighbor(w) as u64 + r.own(w) as u64).min().unwrap_or(0);
     if (min_samples as u64) > total {
         return Err(Error::TooFewPoints { need: min_samples, got: total.min(usize::MAX as u64) as usize });
     }
     Ok(min_samples)
 }
 
-/// Exact HDBSCAN over the kept rows of `points`, weighted by duplicate counts.
+/// HDBSCAN over the kept rows of `points`, weighted by duplicate counts.
 ///
-/// Meant for low-dimensional points (a 2-D or 5-D layout): distances are computed by a plain loop, and the
-/// spanning tree costs O(n²) distance evaluations.
+/// Meant for low-dimensional points (a 2-D or 5-D layout). Up to `exact_below` kept rows the spanning tree
+/// is exact (Prim over all pairs, O(n²) distance evaluations by a plain loop); above, it is built over a
+/// kNN graph of the points with `graph_neighbors` neighbours (see [`HdbscanPath`]).
 ///
 /// ```
 /// use rzn_cluster::{hdbscan, Control, HdbscanParams, Label, Metric, Vectors};
@@ -106,21 +194,34 @@ pub(crate) fn check_params(p: &HdbscanParams, n: usize, total: u64) -> Result<us
 pub fn hdbscan(points: &Vectors, p: &HdbscanParams, c: &Control) -> Result<Clustering> {
     let n = points.n_nodes();
     let weights = points.weights();
-    let total: u64 = weights.iter().map(|&w| w as u64).sum();
-    let min_samples = check_params(p, n, total)?;
+    let min_samples = check_params(p, weights)?;
     let d = points.dim();
-    let _span = tracing::info_span!("hdbscan", n, d, min_cluster_size = p.min_cluster_size, min_samples).entered();
+    let use_graph = match p.path {
+        HdbscanPath::Exact => false,
+        HdbscanPath::Graph => true,
+        HdbscanPath::Auto => n > p.exact_below,
+    };
+    let _span =
+        tracing::info_span!("hdbscan", n, d, min_cluster_size = p.min_cluster_size, min_samples, graph = use_graph)
+            .entered();
     let start = std::time::Instant::now();
     c.check()?;
-    let bytes = n.saturating_mul(d).saturating_mul(4);
-    let mut x = Vec::new();
-    x.try_reserve_exact(n.saturating_mul(d)).map_err(|_| Error::Alloc { bytes })?;
-    points.gather_range(0, n, &mut x);
-    let (nodes, spanning_tree_weight) = exact_nodes(&x, d, points.metric(), weights, min_samples, p, c)?;
-    drop(x);
+    let (nodes, spanning_tree_weight, components) = if use_graph {
+        let k = graph::neighbors_for(p, min_samples, n);
+        let r = graph::graph_nodes(points, min_samples, k, p, c)?;
+        (r.nodes, r.weight, r.components)
+    } else {
+        let bytes = n.saturating_mul(d).saturating_mul(4);
+        let mut x = Vec::new();
+        x.try_reserve_exact(n.saturating_mul(d)).map_err(|_| Error::Alloc { bytes })?;
+        points.gather_range(0, n, &mut x);
+        let (nodes, w) = exact_nodes(&x, d, points.metric(), weights, min_samples, p, c)?;
+        (nodes, w, 1)
+    };
     let out = finish(points, &nodes, spanning_tree_weight)?;
     tracing::info!(
         n,
+        components,
         clusters = out.labels.n_clusters(),
         noise = out.labels.noise().len(),
         spanning_tree_weight,
@@ -145,7 +246,7 @@ pub(crate) fn exact_nodes(
     let tracker = c.tracker(Stage::SpanningTree, 2 * n as u64);
     let core = {
         let _span = tracing::info_span!("core_distances", n, dim, min_samples).entered();
-        mst::core_distances(x, dim, metric, weights, min_samples, &tracker)?
+        mst::core_distances(x, dim, metric, weights, p.core_weights, min_samples, &tracker)?
     };
     let edges = {
         let _span = tracing::info_span!("spanning_tree", n, dim).entered();

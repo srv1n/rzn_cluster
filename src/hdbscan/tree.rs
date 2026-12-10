@@ -43,13 +43,13 @@ pub(crate) struct NodeClusters {
 const NONE: u32 = u32::MAX;
 
 /// Union-find with path halving and union by size.
-struct UnionFind {
+pub(crate) struct UnionFind {
     parent: Vec<u32>,
     size: Vec<u32>,
 }
 
 impl UnionFind {
-    fn new(n: usize) -> Result<Self> {
+    pub(crate) fn new(n: usize) -> Result<Self> {
         let mut parent = try_vec(n, 0u32)?;
         for (i, p) in parent.iter_mut().enumerate() {
             *p = i as u32;
@@ -57,7 +57,7 @@ impl UnionFind {
         Ok(UnionFind { parent, size: try_vec(n, 1u32)? })
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
+    pub(crate) fn find(&mut self, mut x: u32) -> u32 {
         while self.parent[x as usize] != x {
             let g = self.parent[self.parent[x as usize] as usize];
             self.parent[x as usize] = g;
@@ -66,7 +66,7 @@ impl UnionFind {
         x
     }
 
-    fn union(&mut self, a: u32, b: u32) {
+    pub(crate) fn union(&mut self, a: u32, b: u32) {
         let (mut a, mut b) = (self.find(a), self.find(b));
         if a == b {
             return;
