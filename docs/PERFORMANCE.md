@@ -289,3 +289,20 @@ Answer:
   for 2.5 times the time, with no change in topic accuracy. The default stays `umap-learn`'s (200 above
   10,000 nodes) because the time already reaches the kNN step's; whether the extra 0.013 is worth it is a
   question for the evals on the owner's data (E1/E3), not settled here.
+
+## S12: place
+
+M1 Pro, 10 Dec 2026, 8 threads, branch `clu-s12`, release profile, load average 6 to 12 (other projects).
+Command: `PLACE_N=<n> PLACE_D=<d> PLACE_NEW=<m> cargo test --release --test place -- --ignored --nocapture timing`
+(built with `--no-run`, run outside the cargo lock). Data: synthetic topics (1,000 Gaussians), cosine; fit on
+`n` rows with the partitioned graph (√n cells, 8 probes), place `m` more rows with default parameters (8
+probes, 66 epochs). Stage times from the progress callback.
+
+| Fit, n by d | Cells | New rows | Neighbour search | 66 epochs | Total | Per row |
+|---|---|---|---|---|---|---|
+| 100,000 by 256 | 316 | 100,000 | 2.36 s | 0.62 s | 2.98 s | 30 us |
+| 100,000 by 768 | 316 | 20,000 | 1.66 s | 0.83 s | 2.48 s | 124 us |
+
+The search is the kernel work of 9 cells of about 316 rows per new row (1.4 MFLOP per row at 256-D, 4.4 at
+768-D), so it grows with √n of the fit and linearly with `probes`. Small fixtures (`place_bar_*`): 599 digits
+rows in 0.047 s, 1,333 cosine rows in 0.085 s (exact search, 166 epochs).

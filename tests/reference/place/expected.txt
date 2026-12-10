@@ -1,0 +1,9 @@
+numpy 2.4.3
+sklearn 1.9.0
+umap-learn 0.6.0
+digits.place_trust 0.983180 0.983078 0.984230 0.984573 0.984192
+digits.place_trust_median 0.984192
+cosine.place_trust 0.963047 0.963479 0.963004 0.963271 0.963102
+cosine.place_trust_median 0.963102
+cancer.place_trust 0.911650 0.905004 0.904841 0.903141 0.904347
+cancer.place_trust_median 0.904841

@@ -164,3 +164,83 @@ machine (no network download was made), so the second public data set is scikit-
 cancer set, beside the synthetic cosine set. Trustworthiness is computed in Rust; it matches
 `sklearn.manifold.trustworthiness` on `umap-learn`'s digits map to 1e-6 (`trustworthiness_matches_sklearn`).
 15-NN accuracy is leave-one-out on the map, vote ties to the smallest label, the same in both languages.
+
+## S12: placing new rows and staleness (`src/place/`, spec 2.13)
+
+`place(model, fitted, new, params, control)` puts new rows on a fitted map without a rebuild; reference
+`umap-learn` 0.6.0 `transform`, fixtures from `tests/reference/place/make_place_fixtures.py`.
+
+**The model.** `MapModel::new(fitted, graph, map, labels, strength, ModelParams, control)` takes the fit's
+working vectors, kNN graph, layout and labels; `ModelParams` adds the layout parameters, the reduction and
+input dimension, the caller's name for the embedding model, the graph's `dup_eps` and the topic tree as plain
+parent arrays (`tree[0][c]` is the level-1 parent of cluster `c`; S13 fills it). Everything is plain arrays in
+`ModelParts` (`into_parts` / `from_parts`, which checks every length and range): per graph node its fitted
+row, weight, map coordinates, label, strength and fit-time nearest-neighbour distance; the cells; the curve;
+the fit's epochs, step size, repulsion, negative samples and optimiser; `k` and the graph's mean neighbour
+distance (the bandwidth floor). The fitted working vectors are not stored: the caller passes them back
+(`reduce` rebuilds them from the stored input, ruling R8).
+
+**Cells, and fits without them.** A partitioned graph now keeps its cell centroids (`KnnGraph` holds them
+beside `cells()`; crate-internal `cell_centroids()`). A graph without cells (the exact path, or the caller's
+own neighbours through `from_parts`) of at most 30,000 nodes gives a model without cells, and `place`
+searches every fitted row exactly: at 30,000 by 768 that is 46 MFLOP per new row, about three times the
+search of a new row in a 1M-row model at 8 probes (9 cells of 1,000 rows, 14 MFLOP). Above 30,000 nodes `MapModel::new` builds √n cells with the partitioned graph's k-means
+(crate-internal `knn::partition`), seeded by the control, so placing never scans a large fit row by row.
+
+| Step | Here | `umap-learn` `transform` | Why |
+|---|---|---|---|
+| Neighbours | Per new row: its `probes + 1` nearest cells by centroid (default `probes` 8, as the fit), searched exactly; or all rows without cells. Candidates ranked by the block kernel keeping `k + 8`, then recomputed from the row difference and cut to `k`. No refinement pass (the model does not hold the fit's graph). | Its NN-Descent index, or all pairs for small data. | Each row's list depends on that row alone (spec 2.13 step 1). The recomputation makes the final list independent of how rows were grouped into kernel blocks and gives exact zeros for equal rows. |
+| Same as a fitted row | Nearest distance at most the model's `dup_eps` (0: equal rows): fitted coordinates, label, strength. | Distance 0 gives weight 1 and the fitted coordinates. | Spec 2.11; with `dup_eps > 0` a row the fit collapsed as a near duplicate also lands on its representative. |
+| Weights | The fit's bandwidth search (`rho` = nearest distance, target `log2(k + 1)`). | `local_connectivity - 1 = 0` (no `rho`), target `log2(n_neighbors)`, first neighbour left out of the sum. | Spec 2.13 step 3 says the fit's search. With `rho` the nearest neighbour has weight 1, so the largest weight is 1 for every batch: the sampling schedule (`max_weight` 1) does not depend on the batch. `umap-learn` divides by the batch's largest weight. |
+| Start | Weighted mean of the neighbours' coordinates. | Same (`init_graph_transform`). | |
+| Epochs, step | A third of the fit's epochs (166 for a fit of up to 10,000 rows, 66 above); a quarter of the fit's step size; the fit's optimiser. | 100 epochs up to 10,000 new rows, 30 above; a quarter of the step size. | The epoch count must not depend on the batch (spec 2.13 table). |
+| Updates | Per-epoch summed gradients, fitted rows fixed, negatives drawn from all fitted rows, the random stream keyed by a hash of the row's working bytes. | Sequential updates, one seeded stream for the batch. | Same scheme as the fit (S5); the key makes a row's placement independent of its batch. |
+| Cluster | Membership weights summed per label of the neighbours (duplicates' weights not counted, as in the layout); the largest sum wins, ties to the smaller cluster id, noise last. `Noise` when noise wins or the nearest fitted distance exceeds the `far_quantile` (nearest rank) of the winning cluster's fit-time nearest-neighbour distances. Strength: the winning share (0 for noise). | None (`hdbscan.approximate_predict` is the library route). | Spec 2.13 alternatives table. `far_quantile` defaults to 1 (the cluster's largest distance), provisional until eval E3. |
+| Category | `MapModel::category(label, level)`: level 0 the cluster, level 1 its tree parent, and so on. | | No extra work per row. |
+
+**S5's caution** (summed gradients can push a row out of a tight cluster): checked by
+`rows_next_to_a_tight_cluster_stay_in_it`: four clusters of 300 rows at spread 0.01 in 16-D among 600
+background rows, 200 new rows drawn from the clusters; the worst placed row lies 0.004 of the cluster's size
+outside its cluster's box on the map (bar 0.1). The quarter step size keeps the summed pull of `k`
+neighbours from overshooting.
+
+**Pure function.** Neighbours, weights, start, random stream and epoch count depend only on (model, row,
+parameters, seed), so placing A then B gives the same bytes as A and B together, in any row order, at any
+thread count (`placement_is_a_pure_function`, with and without cells). Duplicate new rows collapse onto one
+(identical bytes give identical placements anyway). The one batch dependence left is the cosine `ZeroNorm`
+guard (spec 2.11), which is relative to the batch's median norm: a row within `f32::EPSILON` of that median's
+scale from zero may be excluded in one batch and kept in another.
+
+**Reduction.** New rows come at the model's input dimension and go through the model's reduction here
+(`reduce`, then the guards again). The report keeps the original reasons of rows excluded before the
+reduction and adds rows excluded by it (a prefix of zeros is `ZeroNorm`).
+
+**Drift and staleness.** `Drift` holds integers only: rows placed, excluded and labelled noise, and the
+sum of nearest-fitted distances in fixed point (units of 2^-32, each row rounded down), so `merge` is exact
+and order-free and two batches merge to the drift of one (`placement_is_a_pure_function`). `staleness`
+returns the placed share, the noise gap (placed noise share minus the fit's, per row, duplicates counted)
+and the distance ratio (placed mean nearest-fitted distance over the fit's mean nearest-neighbour distance,
+per row, a collapsed duplicate counting 0). None of the three thresholds has a default (eval E5):
+`rebuild_recommended` is set only by thresholds the caller supplies, or by a hard reason. Hard reasons
+(embedder, metric, input dimension, reduction) compare `StalenessThresholds::current`, the setup new rows
+come from now, with `MapModel::setup()`.
+
+**Neighbour recall without refinement** (`place::tests::cell_search_recall`, 20,000 fitted and 2,000 new
+rows of 200 overlapping topics, 32-D cosine, 141 cells, against the same model searched exactly; recorded,
+no spec bar): probes 2: 0.649, 4: 0.748, 8: 0.844, 16: 0.925, 32: 0.977. The fit's graph reaches 0.90 by its
+refinement pass, which placement cannot run without storing the fit's graph in the model (60 bytes per row
+at k = 15). On the real vectors of S3, per-row probe lists without refinement gave 0.929 at 8 probes. If E2
+or E3 shows placed rows suffer, raise `PlaceParams::probes` (cost grows linearly, see `docs/PERFORMANCE.md`
+S12) or store the graph and refine.
+
+**Bars**, `cargo test --release --test place`:
+
+| Bar | Result |
+|---|---|
+| Spec 6.2 placement layout: trustworthiness at 15 of the placed rows (rows `i % 3 == 2`, the others fitted) at least `umap-learn` `transform`'s minus 0.02; medians over seeds 0 to 4, every seed at least `umap-learn`'s worst minus 0.02 | digits: ours 0.9841 (fit and place), 0.9824 placed into `umap-learn`'s own fitted map; `umap-learn` 0.9842. Cosine: 0.9647, 0.9631; `umap-learn` 0.9631. Breast cancer: 0.9198, 0.9022; `umap-learn` 0.9048. |
+| Spec 6.3 pure function | Batch A then B equals A and B together and the reversed row order, byte for byte (coordinates, labels, strengths), at 1, 4 and 8 threads, with cells and exact; drift of A merged with B equals drift of A and B. |
+| Spec 6.3 fitted rows | Every fitted row of 2,500 (a duplicate included) placed back has its fitted coordinates, label and strength, with cells and exact. |
+| S12 parts | `from_parts(into_parts(model))` equals the model and places identically; inconsistent parts are refused. |
+
+The trustworthiness of placed rows uses only placed rows as queries and ranks among all rows; the Rust
+function matches the fixture script's on `umap-learn`'s maps to 1e-5.
