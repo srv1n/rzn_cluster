@@ -1,7 +1,8 @@
 //! Topic maps from embedding vectors, in pure Rust with no system libraries.
 //!
 //! The v1 rewrite is specified in `docs/SPEC-v1-fable.md` and lands story by story. Available so far:
-//! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, [`kmeans`], [`knn_graph`] and [`reduce`] (Matryoshka truncation).
+//! [`Vectors`] with its input guards, [`Control`], the [`Error`] type, and the steps:
+//! [`kmeans`], [`knn_graph`], [`reduce`] (Matryoshka truncation), [`segment`].
 
 // Parts of the foundation that the next stories (k-means, kNN) call are not used yet.
 #![allow(dead_code)]
@@ -15,6 +16,7 @@ mod knn;
 mod linalg;
 mod reduce;
 mod rng;
+mod segment;
 
 pub use control::{Control, Progress, Stage};
 pub use data::{Label, Labels, Metric, Vectors};
@@ -23,3 +25,4 @@ pub use guard::{Degenerate, InputReport, Reason, ReasonCounts};
 pub use kmeans::{KMeansFit, KMeansParams, kmeans};
 pub use knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
 pub use reduce::{Reduced, Reduction, reduce};
+pub use segment::{SegmentParams, segment};
