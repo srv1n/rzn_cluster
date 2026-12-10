@@ -102,6 +102,8 @@ pub struct HdbscanParams {
     /// Exact or graph path.
     pub path: HdbscanPath,
     /// With [`HdbscanPath::Auto`], the largest number of kept rows clustered exactly (planner rule 7).
+    /// Default 5,000: above it the exact path's O(n²) spanning tree is slower than the graph path and
+    /// more than twice the `hdbscan` library's time (S14, `docs/PERFORMANCE.md`).
     pub exact_below: usize,
     /// Neighbours per point on the graph path; `None` means twice `min_samples`. At least
     /// `min_samples - 1`.
@@ -121,7 +123,7 @@ impl Default for HdbscanParams {
             min_samples: None,
             selection: Selection::ExcessOfMass,
             path: HdbscanPath::Auto,
-            exact_below: 30_000,
+            exact_below: 5_000,
             graph_neighbors: None,
             graph_knn: KnnMethod::Auto,
             core_weights: CoreWeights::OwnOnce,

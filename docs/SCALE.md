@@ -43,8 +43,8 @@ the owner's data: int8 and `f16` yes, Matryoshka 512 at the edge, 256 and 128 no
 above are retrieval and task scores; E1 is the measurement that sets the planner's order.
 
 **Worked case (computed).** 5M by 768 on the 16 GB server, input memory-mapped: an int8 working copy is 3.8 GB,
-working memory about 3.5 GB (700 bytes per row, provisional), scratch about 0.3 GB at 8 cores; 7.6 GB in total. A
-512-value `f32` copy would be 10.2 GB, 14.0 GB in total. (With the provisional `fit_cap` of 1,000,000 the plan still
+working memory about 3.0 GB (600 bytes per row, measured in S14), scratch about 0.3 GB at 8 cores; 7.1 GB in total. A
+512-value `f32` copy would be 10.2 GB, 13.5 GB in total. (With the provisional `fit_cap` of 1,000,000 the plan still
 fits on a sample of 1M rows; E3 sets `fit_cap`.)
 
 ## 2. The int8 working copy (P1; in v1 by ruling R9)
@@ -83,16 +83,16 @@ fitted rows with the stored scales, byte for byte.
 the block into that same scratch, and the block goes through the same `matrixmultiply` call. No second kernel and no
 new dependency. The cost is one multiply per value gathered, which is small next to the kernel's `2 x p` operations
 per value of a block multiplied against p rows; making the copy reads the input twice (once for the scales). Neither
-has been timed yet (S14).
+has been timed yet (S14 timed the `f32` path only).
 
-**Memory per row** (computed, d = 768, `bytes_per_row` 700 provisional):
+**Memory per row** (computed, d = 768, `bytes_per_row` 600, measured in S14):
 
 | Form | Working copy per row | Plus working memory | Per row, total | 1M rows | 5M rows |
 |---|---|---|---|---|---|
-| `f32`, input memory-mapped | 3,072 B (4 d) | 700 B | 3,772 B | 3.8 GB | 18.9 GB |
-| `f32`, input in RAM | 0 (the input is used as it is) | 700 B | 700 B | 0.7 GB | 3.5 GB |
-| int8 | 768 B (d), plus 4 d bytes of scales once | 700 B | 1,468 B | 1.5 GB | 7.3 GB |
-| Matryoshka 512, `f32` | 2,048 B | 700 B | 2,748 B | 2.7 GB | 13.7 GB |
+| `f32`, input memory-mapped | 3,072 B (4 d) | 600 B | 3,672 B | 3.7 GB | 18.4 GB |
+| `f32`, input in RAM | 0 (the input is used as it is) | 600 B | 600 B | 0.6 GB | 3.0 GB |
+| int8 | 768 B (d), plus 4 d bytes of scales once | 600 B | 1,368 B | 1.4 GB | 6.8 GB |
+| Matryoshka 512, `f32` | 2,048 B | 600 B | 2,648 B | 2.6 GB | 13.2 GB |
 
 Scratch is the same for both forms (`f32` blocks), about 32 MB per core at d = 768. An int8 copy saves memory only
 against a copy: when the input is already resident, the full dimension needs no copy and the planner keeps it.
@@ -113,26 +113,26 @@ set and the machine has no kernel rate. Rule 5 of the spec (PCA ladder) does not
 | Rule | What it decides | Implemented as | Default threshold |
 |---|---|---|---|
 | 1 | kNN method | Supplied neighbours: no kNN step (and no reduction or sampling: the graph fixes the rows). Else fitted rows at most `exact_below`: exact, else partitioned with `probes`. | 30,000 and 8 (measured, S3) |
-| 2 | Memory | Peak = working copy + `bytes_per_row` x fitted rows + cores x (gathered 1,024-row block + 4,096-row cell + one 1,024 x 4,096 output block) x 4 bytes, plus one placement chunk (32,768 rows) when sampling. Working copy: the sample (fit x m x w) when sampling; else n x m x w when reducing (int8 or truncation) or when the input is not in RAM; else 0; w is 4 bytes for `f32`, 1 for int8. Must be at most RAM less `reserve_bytes`. | 700 bytes per row, 2 GB reserve: **provisional** until S14 measures it |
+| 2 | Memory | Peak = working copy + `bytes_per_row` x fitted rows + cores x (gathered 1,024-row block + 4,096-row cell + one 1,024 x 4,096 output block) x 4 bytes, plus one placement chunk (32,768 rows) when sampling. Working copy: the sample (fit x m x w) when sampling; else n x m x w when reducing (int8 or truncation) or when the input is not in RAM; else 0; w is 4 bytes for `f32`, 1 for int8. Must be at most RAM less `reserve_bytes`. | 600 bytes per row (measured, S14); 2 GB reserve (a policy choice) |
 | 3 | Full dimension | Used when rule 2 and the time budget hold. The gold-standard configuration. | |
 | 4 | Reduction | Else the first that satisfies both, in the order of ruling R9: the int8 working copy at full dimension (`PlanLimits::int8`, on by default), then the largest size in `Hints::matryoshka_dims` not below `min_dim`. The note compares the full dimension's need with the limit, and says what int8 needed when truncation was chosen. int8 costs the full dimension's kernel work plus a second read of the input, so a time budget the full dimension misses goes to truncation. | `min_dim` 512 (E1, ruling R9) |
 | 6 | Sampling | Above `fit_cap` rows: fit on `fit_cap` rows with the first candidate that fits; if none fits, the candidate that allows the largest sample (binary search each, at least k + 1); place the rest. At or below `fit_cap` every row is fitted; when nothing fits, with the fastest candidate within memory, else the one with the smallest peak (int8 when it is on). | `fit_cap` 1,000,000: **provisional** until E3 |
-| 7 | HDBSCAN path | Fitted rows at most `hdbscan_exact_below`: exact, else the graph path. | 30,000 (measured, S6 and S7) |
-| 8 | Time | Seconds from operation counts: kNN (exact `2 f^2 m`; partitioned: training, assignment, join over `probes + 1` cells, refinement at a quarter of the kernel rate), the layout starts at `kernel_gflops`, two layouts at `epoch_core_seconds` per node and epoch, HDBSCAN at `pair_core_seconds` per pair (exact) or `graph_row_core_seconds` per row, one pass over the input at `copy_bytes_per_second` (two for int8; de-quantisation is not modelled), placing the rest. `None` without a kernel rate; a budget without a rate is ignored with a note. | 1e-6, 4e-9, 1e-5 and 5e9: **provisional** until S14 |
+| 7 | HDBSCAN path | Fitted rows at most `hdbscan_exact_below`: exact, else the graph path. | 5,000 (measured, S14; S6 and S7 had 30,000) |
+| 8 | Time | Seconds from operation counts: kNN kernel work at `kernel_efficiency` of the calibrated rate (exact `2 f^2 m`; partitioned: training, assignment, join over `probes + 1` cells) plus the refinement pass at `refine_value_core_seconds` per row and value, two layouts' fuzzy graph and start at `layout_value_core_seconds` per row and value and their epochs at `epoch_core_seconds` per node and epoch, HDBSCAN at `pair_core_seconds` per pair (exact) or `graph_row_core_seconds` per row, one pass over the input at `copy_bytes_per_second` (two for int8; de-quantisation is not modelled), placing the rest. `None` without a kernel rate; a budget without a rate is ignored with a note. | 0.7, 2.5e-7, 5e-8, 3.5e-6, 4e-8, 2e-4 and 3e9 (measured, S14, M1 Pro) |
 
 Each rule that fires adds a `PlanNote { rule, value, limit, text }` with the two numbers it compared; a threshold at
 its provisional default says so in the note. For example, from `cargo run --example plan -- 5000000 768 16 600`:
 
 ```text
-rule 4: full dimension needs 835 s, budget 600 s; int8 needs 1.9 GB, 838 s; truncated to 512, min_dim 512
-rule 6: 5000000 rows, above fit_cap 1000000 (provisional until E3): fit on 1000000 rows, place the rest
+rule 4: full dimension needs 1164 s, budget 600 s; int8 needs 1.8 GB, 1169 s; truncated to 512, min_dim 512
+rule 6: 5000000 rows, above fit_cap 1000000 (provisional until E3); at 512 values only 496021 rows fit: fit on them, place the rest
 ```
 
-and on 1M by 768 from a memory-mapped file, 8 cores, with RAM one byte short of the full dimension's 4.0 GB peak plus
+and on 1M by 768 from a memory-mapped file, 8 cores, with RAM one byte short of the full dimension's 3.9 GB peak plus
 the 2 GB reserve (`tests/int8.rs`, `planner_picks_int8_at_the_right_budgets`):
 
 ```text
-rule 4: full dimension needs 4.0 GB, 4.0 GB available; int8 working copy at 768 values (ruling R9), 1.7 GB
+rule 4: full dimension needs 3.9 GB, 3.9 GB available; int8 working copy at 768 values (ruling R9), 1.6 GB
 ```
 
 With the input in RAM, truncation costs memory (a copy where the full dimension needs none), so only time can make it
@@ -143,7 +143,7 @@ worth it; with a memory-mapped input it shrinks the copy. A sampled fit at full 
 
 | Band | Plan |
 |---|---|
-| Fitted rows up to `exact_below` | Full precision, exact kNN, exact HDBSCAN. |
+| Fitted rows up to `exact_below` | Full precision, exact kNN; exact HDBSCAN up to `hdbscan_exact_below` (5,000), the graph path above. |
 | Larger, and input plus working memory fit | Full precision, partitioned kNN, graph HDBSCAN. The gold standard. |
 | Does not fit at full dimension | The int8 working copy at full dimension (rulings R9, R14), then as above. |
 | int8 does not fit either, or over the time budget | Matryoshka truncation to the largest size that does, not below 512, then as above. |

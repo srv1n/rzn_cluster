@@ -9,7 +9,12 @@ use rzn_cluster::{
 const RESERVE: u64 = 2_000_000_000;
 const CHUNK: u64 = 32_768;
 
-/// Rule 2 written out independently: working copy + 700 bytes per fitted row + scratch.
+/// Working memory per fitted row measured in S14 (`PlanLimits::bytes_per_row`).
+fn bpr() -> u64 {
+    PlanLimits::default().bytes_per_row
+}
+
+/// Rule 2 written out independently: working copy + `bpr()` bytes per fitted row + scratch.
 fn peak(n: usize, d: usize, dim: usize, fit: usize, cores: u64, in_ram: bool) -> u64 {
     let (n, d, dim, fit) = (n as u64, d as u64, dim as u64, fit as u64);
     let sampled = fit < n;
@@ -24,7 +29,7 @@ fn peak(n: usize, d: usize, dim: usize, fit: usize, cores: u64, in_ram: bool) ->
     if sampled {
         scratch += CHUNK * ((d + dim) * 4 + (15 + 8) * 8 + 64);
     }
-    copy + 700 * fit + scratch
+    copy + bpr() * fit + scratch
 }
 
 fn machine(ram: u64, cores: usize, in_ram: bool) -> Machine {
@@ -71,11 +76,12 @@ fn planner_table() {
     let t256 = peak(1_000_000, 768, 256, 1_000_000, 8, false);
     // Sampled fit of 2M rows at 256 values, 1 core: the largest sample that fits.
     let s_scratch = peak(2_000_000, 768, 256, 0, 1, true);
-    let s_ram = RESERVE + s_scratch + 400_000 * 1724 + 1000;
-    let s_fit = ((s_ram - RESERVE - s_scratch) / 1724) as usize;
+    let per_fit = bpr() + 256 * 4;
+    let s_ram = RESERVE + s_scratch + 400_000 * per_fit + 1000;
+    let s_fit = ((s_ram - RESERVE - s_scratch) / per_fit) as usize;
     let cases = vec![
         Case {
-            name: "rule 1 and 7 boundary: exact at 30,000",
+            name: "rule 1 boundary: exact kNN at 30,000",
             n: 30_000,
             d: 768,
             m: machine(big, 8, true),
@@ -84,13 +90,13 @@ fn planner_table() {
             reduction: Reduction::None,
             knn: Some(KnnMethod::Exact),
             fit: 30_000,
-            hdbscan: HdbscanPath::Exact,
+            hdbscan: HdbscanPath::Graph,
             copy: false,
             peak: peak(30_000, 768, 768, 30_000, 8, true),
             rules: vec![1, 2, 3, 7],
         },
         Case {
-            name: "rule 1 and 7 boundary: partitioned and graph at 30,001",
+            name: "rule 1 boundary: partitioned kNN at 30,001",
             n: 30_001,
             d: 768,
             m: machine(big, 8, true),
@@ -102,6 +108,36 @@ fn planner_table() {
             hdbscan: HdbscanPath::Graph,
             copy: false,
             peak: peak(30_001, 768, 768, 30_001, 8, true),
+            rules: vec![1, 2, 3, 7],
+        },
+        Case {
+            name: "rule 7 boundary: exact HDBSCAN at 5,000",
+            n: 5_000,
+            d: 768,
+            m: machine(big, 8, true),
+            b: Budget::default(),
+            h: Hints::default(),
+            reduction: Reduction::None,
+            knn: Some(KnnMethod::Exact),
+            fit: 5_000,
+            hdbscan: HdbscanPath::Exact,
+            copy: false,
+            peak: peak(5_000, 768, 768, 5_000, 8, true),
+            rules: vec![1, 2, 3, 7],
+        },
+        Case {
+            name: "rule 7 boundary: graph HDBSCAN at 5,001",
+            n: 5_001,
+            d: 768,
+            m: machine(big, 8, true),
+            b: Budget::default(),
+            h: Hints::default(),
+            reduction: Reduction::None,
+            knn: Some(KnnMethod::Exact),
+            fit: 5_001,
+            hdbscan: HdbscanPath::Graph,
+            copy: false,
+            peak: peak(5_001, 768, 768, 5_001, 8, true),
             rules: vec![1, 2, 3, 7],
         },
         Case {
@@ -279,11 +315,11 @@ fn planner_table() {
             d: 64,
             m: machine(big, 4, true),
             b: Budget::default(),
-            h: Hints { limits: PlanLimits { hdbscan_exact_below: 19_999, ..Default::default() }, ..Default::default() },
+            h: Hints { limits: PlanLimits { hdbscan_exact_below: 20_000, ..Default::default() }, ..Default::default() },
             reduction: Reduction::None,
             knn: Some(KnnMethod::Exact),
             fit: 20_000,
-            hdbscan: HdbscanPath::Graph,
+            hdbscan: HdbscanPath::Exact,
             copy: false,
             peak: peak(20_000, 64, 64, 20_000, 4, true),
             rules: vec![1, 2, 3, 7],
@@ -339,12 +375,12 @@ fn planner_table() {
     assert_eq!((r4.value, r4.limit), (full_1m as f64, (full_1m - 1) as f64));
     assert!(r4.text.contains("truncated to 512, min_dim 256"), "{}", r4.text);
     assert!(!r4.text.contains("provisional"), "min_dim is set by E1 (ruling R9): {}", r4.text);
-    // Provisional thresholds say so at their defaults only.
+    // The per-row figure is measured (S14): rule 2's note says so at the default and not otherwise.
     let r2 = &p.notes.iter().find(|n| n.rule == 2).unwrap().text;
-    assert!(r2.contains("provisional until S14"), "{r2}");
+    assert!(r2.contains("measured in S14") && !r2.contains("provisional"), "{r2}");
     let h = Hints { limits: PlanLimits { bytes_per_row: 800, ..trunc_limits() }, ..hints(&mm) };
     let p = plan(1_000_000, 768, &machine(big, 8, true), &Budget::default(), &h);
-    assert!(!p.notes.iter().find(|n| n.rule == 2).unwrap().text.contains("provisional"));
+    assert!(!p.notes.iter().find(|n| n.rule == 2).unwrap().text.contains("S14"));
 }
 
 /// Rule 8: with a kernel rate the plan estimates seconds, and a budget moves the plan only between the
@@ -360,7 +396,7 @@ fn planner_budget() {
     let full = plan(n, 768, &m, &Budget::default(), &h);
     let s_full = full.seconds.unwrap() as f64;
     assert_eq!(full.reduction, Reduction::None);
-    assert!(full.notes.iter().any(|x| x.rule == 8 && x.text.contains("provisional until S14")));
+    assert!(full.notes.iter().any(|x| x.rule == 8 && x.text.contains("time constants measured in S14")));
     // The estimate at 256 values: the same machine with only room for 256.
     let tight = Machine { ram_bytes: RESERVE + peak(n, 768, 256, n, 8, false), ..m };
     let small = plan(n, 768, &tight, &Budget::default(), &h);

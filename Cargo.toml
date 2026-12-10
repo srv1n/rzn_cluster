@@ -41,3 +41,7 @@ harness = false
 [[bench]]
 name = "reduce_mmap"
 harness = false
+
+[[bench]]
+name = "pipeline"
+harness = false

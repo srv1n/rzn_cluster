@@ -21,9 +21,10 @@
 //! 7. HDBSCAN: exact up to `hdbscan_exact_below` fitted rows, the graph path above.
 //! 8. Estimated seconds from operation counts, the kernel rate and per-step constants.
 //!
-//! Thresholds without a measured value (`bytes_per_row`, `reserve_bytes`, `fit_cap` and the time
-//! constants) have provisional defaults in [`PlanLimits`]; the note of
-//! every rule that uses one at its default says so. Stories S14 and S15 replace them.
+//! `bytes_per_row` and the time constants of rule 8 were measured in S14 (`docs/PERFORMANCE.md`); `min_dim`
+//! 512 comes from eval E1 (ruling R9). Thresholds without a measured value yet (`fit_cap`) have provisional
+//! defaults in [`PlanLimits`]; the note of every rule that uses one at its default says so. Story S15
+//! replaces them.
 
 use crate::error::{Result, invalid};
 use crate::hdbscan::HdbscanPath;
@@ -203,7 +204,8 @@ pub struct Hints {
     pub limits: PlanLimits,
 }
 
-/// Thresholds and constants of the planner. Defaults marked provisional have no measured value yet.
+/// Thresholds and constants of the planner. Defaults marked provisional have no measured value yet; the
+/// time constants are the M1 Pro's (S14) and scale with the machine only through `cores` and the kernel rate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanLimits {
     /// Neighbours per row (for operation counts).
@@ -212,9 +214,11 @@ pub struct PlanLimits {
     pub exact_below: usize,
     /// Rule 1: probes of the partitioned search (S3: 8).
     pub probes: usize,
-    /// Rule 2: working memory per fitted row. Provisional: 700 (spec 5.3, computed), until S14 measures it.
+    /// Rule 2: working memory per fitted row, beyond the input and any working copy, scratch excluded
+    /// (S14 on the M1 Pro, counting allocator: 579 bytes per row between 100k and 1M by 768, whose whole
+    /// working peak was 624 bytes per row with scratch; rounded up to 600).
     pub bytes_per_row: u64,
-    /// Rule 2: RAM kept free for everything else. Provisional: 2 GB.
+    /// Rule 2: RAM kept free for everything else. A policy choice, not a measurement: 2 GB.
     pub reserve_bytes: u64,
     /// Rule 4: smallest Matryoshka size allowed: 512 (eval E1 on EmbeddingGemma 2, ruling R9: 512 at the
     /// edge of the seed floor, 256 and 128 outside it).
@@ -224,17 +228,29 @@ pub struct PlanLimits {
     pub int8: bool,
     /// Rule 6: most rows fitted; above it the rest are placed. Provisional: 1,000,000, until eval E3.
     pub fit_cap: usize,
-    /// Rule 7: largest fit clustered by exact HDBSCAN: 30,000 (S6 and S7, `HdbscanParams::exact_below`).
+    /// Rule 7: largest fit clustered by exact HDBSCAN: 5,000 (S14, `HdbscanParams::exact_below`; S6 and S7
+    /// had 30,000).
     pub hdbscan_exact_below: usize,
-    /// Rule 8: core-seconds per node and epoch of a layout. Provisional: 1e-6, until S14.
+    /// Rule 8: share of the calibrated kernel rate ([`calibrate`]) the kNN step's kernel work reaches
+    /// (S14: 0.68 at 100k and 0.74 at 1M by 768; 0.7).
+    pub kernel_efficiency: f64,
+    /// Rule 8: core-seconds per row and value of the kNN refinement pass (S14: 2.5e-7 at 1M by 768,
+    /// memory-bound; 8e-8 at 100k, where the rows stay in cache).
+    pub refine_value_core_seconds: f64,
+    /// Rule 8: core-seconds per row and value of one layout's fuzzy graph and start (S14: 5.2e-8 at
+    /// 1M by 768, 4e-8 at 100k).
+    pub layout_value_core_seconds: f64,
+    /// Rule 8: core-seconds per node and epoch of a layout, the 2-D map and the 5-D clustering space
+    /// averaged (S14: 3.5e-6 at 1M, from 49 s for the map and 124 s for the 5-D layout; 1.8e-6 at 100k).
     pub epoch_core_seconds: f64,
-    /// Rule 8: core-seconds per pair of exact HDBSCAN (core distances and Prim). Provisional: 4e-9 (S6,
-    /// loaded machine), until S14.
+    /// Rule 8: core-seconds per pair of exact HDBSCAN (core distances and Prim) (S14: 3.8e-8 to
+    /// 4e-8 at 2,000 and 5,000 points by 5, loaded machine).
     pub pair_core_seconds: f64,
-    /// Rule 8: core-seconds per row of graph HDBSCAN. Provisional: 1e-5 (S7: 1.2 s for 160,837 rows under
-    /// load), until S14.
+    /// Rule 8: core-seconds per row of graph HDBSCAN, its own kNN graph included (S14: 2e-4 at 1M
+    /// by 5, 9e-5 at 100k).
     pub graph_row_core_seconds: f64,
-    /// Rule 8: bytes per second of one pass over the input (S4 measured 3.8 to 7.1 GB/s). Provisional: 5e9.
+    /// Rule 8: bytes per second of one pass over the input (S14: 3.0 GB/s for 1M by 768 truncated to 256
+    /// into a fresh allocation; S4 measured 3.8 to 7.1 GB/s from a mapped file).
     pub copy_bytes_per_second: f64,
 }
 
@@ -244,16 +260,19 @@ impl Default for PlanLimits {
             k: 15,
             exact_below: 30_000,
             probes: 8,
-            bytes_per_row: 700,
+            bytes_per_row: 600,
             reserve_bytes: 2_000_000_000,
             min_dim: 512,
             int8: true,
             fit_cap: 1_000_000,
-            hdbscan_exact_below: 30_000,
-            epoch_core_seconds: 1e-6,
-            pair_core_seconds: 4e-9,
-            graph_row_core_seconds: 1e-5,
-            copy_bytes_per_second: 5e9,
+            hdbscan_exact_below: 5_000,
+            kernel_efficiency: 0.7,
+            refine_value_core_seconds: 2.5e-7,
+            layout_value_core_seconds: 5e-8,
+            epoch_core_seconds: 3.5e-6,
+            pair_core_seconds: 4e-8,
+            graph_row_core_seconds: 2e-4,
+            copy_bytes_per_second: 3e9,
         }
     }
 }
@@ -374,7 +393,7 @@ impl Ctx<'_> {
         let l = self.l;
         let rate = self.m.kernel_gflops as f64 * 1e9;
         let cores = self.m.cores.max(1) as f64;
-        let (n, d, m, f, k) = (self.n as f64, self.d as f64, c.dim as f64, fit as f64, l.k as f64);
+        let (n, d, m, f) = (self.n as f64, self.d as f64, c.dim as f64, fit as f64);
         let mut t = 0.0;
         if self.sampling(fit) || self.copies(c) {
             // int8 reads the input twice: once for the scales, once for the codes.
@@ -386,20 +405,22 @@ impl Ctx<'_> {
         if !self.neighbors {
             t += if partitioned {
                 let probes = l.probes as f64 + 1.0;
+                // Kernel work: training the cells on a sample, assigning every row, each row's probe
+                // cells, and the join of each row with its own and its probed cells.
                 let train = 2.0 * 10.0 * 64.0 * cells * cells * m;
-                let assign = 2.0 * f * cells * m;
+                let assign = 2.0 * 2.0 * f * cells * m;
                 let join = 2.0 * f * probes * (f / cells) * m;
-                // The refinement pass compares about 2k² pairs per row by a plain loop, 4 times slower.
-                let refine = 4.0 * f * 2.0 * k * k * 2.0 * m;
-                (train + assign + join + refine) / rate
+                // The refinement pass reads rows scattered over the input: memory-bound, per row and value.
+                let refine = f * m * l.refine_value_core_seconds / cores;
+                (train + assign + join) / (rate * l.kernel_efficiency) + refine
             } else {
-                2.0 * f * f * m / rate
+                2.0 * f * f * m / (rate * l.kernel_efficiency)
             };
         }
-        // Two layouts (map and clustering space), each with its start and epochs.
+        // Two layouts (map and clustering space), each with its fuzzy graph and start, then its epochs.
         let epochs = if fit <= 10_000 { 500.0 } else { 200.0 };
+        t += 2.0 * f * m * l.layout_value_core_seconds / cores;
         t += 2.0 * epochs * f * l.epoch_core_seconds / cores;
-        t += 2.0 * f * m * (2.0 + 5.0 + 16.0) * 9.0 / rate;
         t += if fit <= l.hdbscan_exact_below {
             f * f * l.pair_core_seconds / cores
         } else {
@@ -540,7 +561,7 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
             gb(m.ram_bytes),
             gb(l.reserve_bytes),
             l.bytes_per_row,
-            prov(l.bytes_per_row == def.bytes_per_row && l.reserve_bytes == def.reserve_bytes, "S14")
+            if l.bytes_per_row == def.bytes_per_row { " (measured in S14)" } else { "" }
         ),
     ));
 
@@ -623,7 +644,7 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
             let lim = limit.unwrap_or(0.0);
             let vs = if limit.is_some() { format!(", budget {lim:.0} s") } else { String::new() };
             let text = format!(
-                "estimated {s:.1} s at {:.0} GFLOP/s{vs} (time constants provisional until S14)",
+                "estimated {s:.1} s at {:.0} GFLOP/s{vs} (time constants measured in S14 on an M1 Pro)",
                 m.kernel_gflops
             );
             notes.push(note(8, s, lim, text));

@@ -176,11 +176,11 @@ fn int8_knn_recall_against_f32() {
 
 const RESERVE: u64 = 2_000_000_000;
 
-/// Rule 2 written out independently, with the bytes per stored value: working copy + 700 bytes per
-/// fitted row + scratch (f32 scratch, also for int8).
+/// Rule 2 written out independently, with the bytes per stored value: working copy + the measured bytes
+/// per fitted row (S14, `PlanLimits::bytes_per_row`) + scratch (f32 scratch, also for int8).
 fn peak(n: u64, d: u64, dim: u64, width: u64, cores: u64, in_ram: bool) -> u64 {
     let copy = if dim < d || width == 1 || !in_ram { n * dim * width } else { 0 };
-    copy + 700 * n + cores * 4 * ((1024 + 4096) * dim + 1024 * 4096)
+    copy + PlanLimits::default().bytes_per_row * n + cores * 4 * ((1024 + 4096) * dim + 1024 * 4096)
 }
 
 fn machine(ram: u64, in_ram: bool) -> Machine {
