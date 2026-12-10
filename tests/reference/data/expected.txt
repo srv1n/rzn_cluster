@@ -1,0 +1,16 @@
+numpy 2.4.3
+sklearn 1.9.0
+blobs_sep.kmeans_k 8
+blobs_sep.kmeans_inertia 95324.632812 95324.632812 95324.625000 95324.625000 95324.625000
+blobs_sep.kmeans_inertia_median 95324.625000
+blobs_sep.sklearn_ari 1.000000
+blobs_hard.kmeans_k 20
+blobs_hard.kmeans_inertia 543305.875000 633511.500000 553319.375000 545101.312500 498128.500000
+blobs_hard.kmeans_inertia_median 545101.312500
+digits.duplicates_removed 0
+digits.kmeans_k 10
+digits.kmeans_inertia 1171289.250000 1195038.875000 1165223.875000 1165420.250000 1167763.500000
+digits.kmeans_inertia_median 1167763.500000
+weighted.kmeans_k 10
+weighted.kmeans_inertia 489897.000000 566377.875000 489897.000000 489897.000000 489897.000000
+weighted.kmeans_inertia_median 489897.000000

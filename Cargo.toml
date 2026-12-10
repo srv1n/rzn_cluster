@@ -33,3 +33,7 @@ overflow-checks = true
 
 [profile.release]
 codegen-units = 1
+
+[[bench]]
+name = "steps"
+harness = false

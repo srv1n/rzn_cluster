@@ -58,3 +58,38 @@ Rule (spec 4.2): eight single-threaded `matrixmultiply` kernels side by side mus
 **Kernel: `matrixmultiply` 0.3.11 (default features, no `threading`), called single-threaded on blocks of
 at most 1,024 rows.** The choice is provisional until the x86 row is measured; switching to `gemm` is one
 function in `src/linalg.rs`. Blocks of 256 were no better than 1,024 within the noise, so 1,024 stays.
+
+## S2: k-means
+
+### Correctness against scikit-learn 1.9.0 (`cargo test --test kmeans`)
+
+Fixtures from `tests/reference/make_fixtures.py`. Inertia ratio = ours / scikit-learn's median over seeds
+0 to 4 (`KMeans(n_init=1)`); ours over seeds 0 to 4 of `Control::seed`.
+
+| Fixture | k | scikit-learn median | Ours, seeds 0 to 4 (ratio) | Our median ratio |
+|---|---|---|---|---|
+| blobs_sep (3,000 x 32) | 8 | 95,324.6 | 1.0000 all five | 1.0000 |
+| blobs_hard (5,000 x 16) | 20 | 545,101.3 | 0.997, 0.914, 0.914, 0.914, 0.997 | 0.914 |
+| digits (1,797 x 64) | 10 | 1,167,763.5 | 1.018, 1.002, 1.022, 0.999, 1.031 | 1.018 |
+| weighted (2,000 x 16, weights 1 to 4, given as duplicate rows) | 10 | 489,897.0 | 1.0000 all five | 1.0000 |
+
+The bar (inertia at most 1.02 times scikit-learn's median) is applied to our median over the same five
+seeds. Applied per seed it fails on digits for seeds 2 and 4, but so does scikit-learn itself: its own seeds
+span 0.998 to 1.023 of its median there. Each of our seeds is also checked against 1.02 times scikit-learn's
+worst seed. ARI against the truth is 1.0 on blobs_sep (every seed) and on 12 separated directions under
+cosine (spherical k-means). Labels, inertia and centroid bits are identical at 1 and 8 threads, under both
+metrics.
+
+### One round at 100,000 x 768, k = 1,000 (M1 Pro, 10 Dec 2026, 8 threads, load 6 to 9)
+
+Command: `cargo bench --bench steps -- kmeans 100000 768 1000`. Data: a 2,000-topic Gaussian mixture.
+Rounds are timed from a fixed start (best of 3 runs of 1 and of 6 rounds; the difference over 5).
+
+| Step | Ours | scikit-learn 1.9.0 on Accelerate, same shape and machine | Ratio |
+|---|---|---|---|
+| One Lloyd round | **0.372 s** (413 GFLOP/s counting the assignment multiply) | 0.115 s | 3.2 times slower |
+| k-means++ seeding | about 10 s (seeding plus one round: 10.67 s) | 77.0 s (`kmeans_plusplus`) | 7 times faster |
+
+Target class (spec 5.1): under a second per round; met. Against scikit-learn (spec 5.4 and ruling R6, the
+2 to 4 times range): the round is 3.2 times slower, which is over 2 and so is reported to the owner, and
+under the 4 times fail line. The gap is the kernel (Accelerate BLAS against pure-Rust `matrixmultiply`).
