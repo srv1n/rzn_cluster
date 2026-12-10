@@ -1,0 +1,362 @@
+# Public benchmarks (story S18)
+
+Real embeddings, public data, one rented 8-core x86 box (10 and 11 Dec 2026). Two sets: 1M DBpedia entities
+embedded by OpenAI `text-embedding-3-large` (1,536 values), and 2.25M arXiv abstracts embedded by
+InstructorXL (768), with each paper's arXiv category as a human label.
+
+## Summary
+
+- **The whole topic map of 1M DBpedia rows at 1,536 dimensions takes about 6 minutes** (350 and 376 s in
+  two runs) and 6.8 GB of heap (7.1 GB peak RSS), of which 6.1 GB is the input itself: the crate's own working memory is 632 bytes per row, under the
+  spec's 700. It finds about 1,000 topics (44% of rows left as noise) that read well: English parishes,
+  Japanese towns, jazz musicians, radio stations, flowering plants (examples below).
+- **The planner chose full precision** (it fits), partitioned kNN with 8 probes and graph HDBSCAN, and
+  estimated 352 s for the 376 s it took. For 2.25M arXiv rows it estimated 661 s for 993 s.
+- **int8 keeps the map; Matryoshka 512 nearly does; 256 does not.** Against the full run, int8 keeps 97.8%
+  of every row's neighbours and clusters at ARI 0.95 on the clustered rows, inside the seed floor (two seeds
+  at full precision: 94.8% and 0.96). 512 keeps 77% of neighbours (0.94 ARI), just outside; 256 keeps 62%
+  (0.79), well outside. This agrees with ruling R9. But int8 was 25% slower than full precision here (437 s
+  against 350 s at the same code; its refinement pass is 2.5 times slower), and it only saves memory when the caller drops the `f32` input.
+- **The kNN step is the weak part on real data.** Recall against exact is 0.927 with the defaults (the
+  bar is 0.90), against 0.9994 on S14's synthetic data. pynndescent reaches the same recall 1.65 to 2.8 times
+  faster on these 1,536-d vectors, so spec 5.4's "no slower at equal recall" fails here. HDBSCAN is 0.30
+  times hdbscan and 1.66 times fast_hdbscan on the same layout.
+- **Against the arXiv categories the clusters score like the Python pipeline's**: on a 200k sample, ARI
+  0.26 and NMI 0.61 against the fine category for the crate, 0.26 to 0.39 and 0.61 to 0.62 for
+  umap-learn with hdbscan or fast_hdbscan, while the crate's whole run takes 34 s against 52 s (unseeded
+  umap-learn) or 160 s (seeded). On all 2.25M rows: ARI 0.32 at the 10-node tree level against the 37
+  archives, NMI 0.57 for the clusters against the 171 categories. 61% of the papers are noise at R12's
+  settings, and with noise counted as one class every score is near 0.
+
+## Machine
+
+| | |
+|---|---|
+| Box | Hetzner cx43, rented for these runs (10 and 11 Dec 2026, UTC evening of 10 Dec) |
+| CPU | AMD EPYC-Rome, 8 vCPU (1 thread per core), 16 MiB L3; no AVX-512 |
+| RAM | 16 GB (15.99 GB `MemTotal`; `Machine::detect` reads 16.4e9 bytes), 8 GB swap, unused |
+| OS | Ubuntu 24.04.5 LTS, Linux 6.8.0 |
+| Rust | rustc 1.100.0, release profile (`codegen-units = 1`), 8 Rayon threads |
+| Python | 3.12.3: NumPy 2.5.5 (OpenBLAS 0.3.34), SciPy 1.18.1, scikit-learn 1.10.0, umap-learn 0.6.0, pynndescent 0.8.0, hdbscan 0.8.44, fast_hdbscan 0.3.4, Numba 0.68.1, pyarrow 26.0.1 |
+| Kernel rate | `calibrate()`: 602 GFLOP/s before the first DBpedia run |
+
+Every job ran alone, as a `systemd-run` unit, one at a time. The 1-minute load average is given beside the
+timings; it includes the job itself (about 7 to 8 while a Rust step runs on 8 threads).
+
+## Data
+
+| Set | Rows x dim | Model | Source | Licence (dataset card) |
+|---|---|---|---|---|
+| DBpedia entities | 1,000,000 x 1,536 | OpenAI `text-embedding-3-large` at 1,536 (Matryoshka-trained: a prefix of the vector is itself an embedding) of title + text | [Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M](https://huggingface.co/datasets/Qdrant/dbpedia-entities-openai3-text-embedding-3-large-1536-1M), the first 1M entries of [BeIR/dbpedia-entity](https://huggingface.co/datasets/BeIR/dbpedia-entity) | MIT (card). The text is DBpedia abstracts of Wikipedia articles (CC BY-SA); titles are quoted below. |
+| arXiv abstracts | 2,254,000 x 768 | InstructorXL, instruction "Represent the Research Paper abstract for retrieval; Input:" | [Qdrant/arxiv-abstracts-instructorxl-embeddings](https://huggingface.co/datasets/Qdrant/arxiv-abstracts-instructorxl-embeddings) (vectors from the Alexandria Index) | None declared on the card. |
+| arXiv categories | 2,689,088 papers | (its own embeddings are not used) | [nomadicsynth/arxiv-dataset-abstract-embeddings](https://huggingface.co/datasets/nomadicsynth/arxiv-dataset-abstract-embeddings): arXiv metadata with an `id` and a `categories` column; only those two are read | None declared on the card. The arXiv metadata snapshot it carries is published by Cornell on Kaggle under CC0. |
+
+**Joining the categories.** The InstructorXL set keeps each paper's arXiv identifier in its `DOI` column, in
+the same form as the metadata's `id` (`2003.05463`, `cond-mat/0406106`); both are trimmed and any version
+suffix (`v2`) is dropped. **All 2,254,000 rows joined (join rate 100%)**, with no duplicate ids. The label of
+a paper is its first (primary) category, for example `cs.LG`, and its archive is the part before the dot
+(`cs`, `math`, `hep-ph`, `cond-mat`). The rows cover 171 first categories in 37 archives (including retired
+archives such as `alg-geom` and `chao-dyn`, which are kept as they are). The largest archives: math 455,327,
+cs 416,101, cond-mat 294,259, astro-ph 283,155, physics 161,414, hep-ph 126,144, hep-th 100,596, quant-ph
+98,207.
+
+## How to reproduce
+
+Everything is in `benches/public/`; nothing reads a private file or calls a network service other than the
+Hugging Face download.
+
+| File | Does |
+|---|---|
+| `run_all.sh` | The driver. `benches/public/run_all.sh` with no argument runs every stage from a clean Linux box: `setup` (uv, Python 3.12 venv with the versions above, Rust 1.100), `fetch` (the three Hugging Face snapshots, about 21 GB), `prepare`, `build`, `dbpedia`, `dbpedia-compare`, `dbpedia-python`, `arxiv`, `arxiv-python`. Name stages to run some of them. `WORK` (default `/work`) holds data, venv, runs and logs. |
+| `prepare.py` | Parquet to raw row-major `f32` (header line `f32 <rows> <cols>`), plus DBpedia titles and term ids for the keywords, and the arXiv category join. |
+| `main.rs` (bench `public`) | `map`: `topic_map` with a per-stage timeline and a counting allocator, writing labels, tree levels per row, representatives, c-TF-IDF keywords and `summary.json`. `graph`: the kNN graph `topic_map` builds (same plan, same seed, so the same graph), the 5-D layout and this crate's HDBSCAN on it. `compare`: the crate's `compare` of two label files. `keywords`, `plan`. |
+| `score.py` | Exact neighbours of 2,000 rows (NumPy), recall, kNN overlap, ARI/NMI against the arXiv labels, the example topics, and the Python baselines (pynndescent, umap-learn, hdbscan, fast_hdbscan). |
+
+Disk: about 21 GB of downloads and 13 GB of raw files. Peak heap: 8.9 GB (the 512 run, which keeps the
+1,536-d input in RAM beside its 512-d working copy).
+
+## DBpedia 1M x 1,536: the full pipeline
+
+`public map dbpedia.f32 <run> [--reduce m] [--seed s]`: `topic_map` with the crate's defaults (kNN k 15,
+2-D map, 5-D clustering space with `min_dist` 0, tree levels 50 and 10) and the planner's plan for this
+machine. **HDBSCAN uses ruling R12's values, `min_cluster_size` 100 (n / 3,000 clamped to 10..100) and
+`min_samples` 10**: the runs before the P1 merge passed them explicitly, and since P1 they are the crate's
+`HdbscanParams::default()`, so every run here has the same settings (the old default of 10 is a separate
+run below). The reduced runs pass a plan whose only change is `Reduction::Truncate(m)` or
+`Reduction::Int8`, so `topic_map` makes its own working copy (renormalised after a truncation). The input
+stays in RAM in every run; with a reduction a caller could drop it after the copy.
+
+**The plan the planner picked** (full dimension; `calibrate()` 602 GFLOP/s):
+
+```
+rule 1: 1000000 fitted rows, above 30000: partitioned kNN with 8 probes
+rule 2: peak 985.9 MB within 14.4 GB available (16.4 GB RAM less 2.0 GB reserve); 600 bytes per fitted row (measured in S14)
+rule 3: full dimension 1536: no reduction (it fits)
+rule 7: 1000000 fitted rows, above 5000: graph HDBSCAN
+rule 8: estimated 352.0 s at 602 GFLOP/s (time constants measured in S14 on an M1 Pro)
+```
+
+Measured 376.2 s and 349.7 s, so the estimate was within 7%. The rule 2 peak excludes the input (the input is the caller's);
+measured working memory was 0.632 GB against the 0.986 GB estimate.
+
+### Time per stage and memory
+
+Seconds per stage (span from the stage's first progress report to the next stage's). The kNN step is
+Partition + Neighbors + Refine; HDBSCAN includes its own kNN on the 5-D layout. Heap from the counting
+allocator; "working" is the peak less the 6.144 GB input. The 1-minute load is at the start and end of each
+run (the run itself accounts for about 7).
+
+| Run | Reduce | kNN | 2-D map | 5-D space | HDBSCAN | Describe | **topic_map** | Peak heap GB | Working GB (bytes per row) | Clusters | Noise | Load |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Full 1,536, seed 1 | | 151.6 (11.0 / 100.0 / 40.6) | 64.2 | 139.6 | 20.2 | 0.6 | **376.2** | 6.776 | 0.632 (632) | 1,018 | 44.2% | 3.6 to 7.4 |
+| Full 1,536, seed 2 | | 146.2 (10.6 / 95.0 / 40.6) | 59.7 | 152.5 | 19.0 | 0.5 | **377.9** | 6.776 | 0.632 (632) | 977 | 43.0% | 5.9 to 8.0 |
+| Full 1,536, seed 1, rerun at code `2a258ba` | | 143.7 (10.8 / 94.4 / 38.6) | 57.4 | 129.0 | 19.1 | 0.5 | **349.7** | 6.776 (RSS 7.14) | 0.632 (632) | 1,018 | 44.2% | 1.1 to 7.1 |
+| int8 working copy (code `2a258ba`) | 2.8 | 205.9 (11.7 / 97.9 / 96.2) | 62.0 | 145.8 | 19.3 | 1.0 | **436.7** | 8.328 (RSS 8.66) | 2.184 (2,184: 1,536 of them the int8 copy) | 1,009 | 43.6% | 5.8 to 7.0 |
+| Truncated to 512 | 1.1 | 63.2 (3.9 / 38.5 / 20.8) | 59.6 | 142.0 | 19.3 | 0.4 | **285.4** | 8.836 | 2.692 (2,692: 2,048 of them the 512-d copy) | 1,053 | 43.9% | 6.3 to 7.6 |
+| Truncated to 256 | 0.6 | 43.9 (2.1 / 24.8 / 17.0) | 57.9 | 136.3 | 19.8 | 0.2 | **258.6** | 7.811 | 1.667 (1,667: 1,024 of them the copy) | 964 | 41.2% | 6.6 to 7.0 |
+
+Guards (`Vectors::new`) took 0.8 s before each run: no row excluded, no exact duplicate. Reading the 6.1 GB
+file took 3.0 s. Keywords (crate c-TF-IDF over 28.3M term ids, 55,372 terms) took 0.22 s.
+
+- **Working memory is 632 bytes per row at full dimension**, against the spec 5.3 target of 700 bytes per row
+  plus 0.5 GB (1.2 GB at 1M): met. It is the same as S14's 624 at 768 dimensions: the working memory does not
+  grow with the dimension. The truncated runs add exactly their working copy (n x m x 4 bytes).
+- **The 5-D clustering layout is about as long as the kNN step** (121 to 145 s of epochs). Spec 5.2's interim
+  rule (no stage slower than the kNN step) fails clearly at 512 and 256, and at full dimension it passes or
+  fails by a few seconds from run to run (seed 2: 152.5 s against 146.2 s), as in S14 on x86.
+- **int8 is slower than full precision here, not faster**: 436.7 s against 349.7 s for full precision at
+  the same code (`2a258ba`). Its kNN step takes 205.9 s against 143.7 s, and nearly all of the difference
+  is the refinement pass (96.2 s against 38.6 s); the cell join itself (Neighbors 97.9 s against 94.4 s)
+  costs about the same as in `f32`. The int8 copy saves memory only when the caller can drop the `f32`
+  input; with the input in RAM, as here, the peak is 1.55 GB higher (heap 8.328 GB against 6.776 GB; peak
+  RSS 8.66 GB against 7.14 GB). The planner does not choose int8 for this input (the full dimension fits);
+  the run forced it, to measure it.
+- Truncation saves only kNN time: 151.6 s at 1,536, 63.2 s at 512, 43.9 s at 256. The layouts and HDBSCAN
+  do not depend on the dimension, so the whole run is 24% shorter at 512 and 31% at 256.
+
+### kNN recall against exact, and against pynndescent
+
+Recall at 15 on 2,000 evenly spaced rows against exact cosine neighbours (NumPy, all 1M rows; the truncated
+runs against exact neighbours at their own dimension). `public graph` builds the same graph `topic_map`
+builds (same plan, same seed).
+
+| Run | Probes : refine passes | kNN s | Recall at 15 |
+|---|---|---|---|
+| Full, seed 1 (the plan's defaults) | 8 : 1 | 147.7 | **0.9272** |
+| Full, seed 2 | 8 : 1 | 146.1 | 0.9255 |
+| Truncated to 512 (against exact at 512) | 8 : 1 | 65.1 | 0.9332 |
+| Truncated to 256 (against exact at 256) | 8 : 1 | 45.3 | 0.9249 |
+| int8 working copy (against exact at full precision) | 8 : 1 | 202.7 | 0.9243 |
+| Full | 16 : 1 | 251.4 | 0.9563 |
+| Full | 4 : 1 | 105.9 | 0.8838 |
+| Full | 2 : 1 | 83.5 | 0.8293 |
+| Full | 2 : 0 | 45.8 | 0.7037 |
+| Full | 8 : 2 | 178.2 | 0.9456 |
+| Full | 4 : 2 | 126.7 | 0.9118 |
+| Full | 2 : 2 | 109.7 | 0.8663 |
+| pynndescent 0.8.0, `n_neighbors` 16 (cosine, `low_memory`, seeded) | | 76.8 | 0.9124 |
+| pynndescent, `n_neighbors` 32 | | 88.6 | 0.9779 |
+| pynndescent, `n_neighbors` 48 | | 140.2 | 0.9903 |
+
+Load 2.8 to 7.8 throughout (the job itself). pynndescent's peak RSS was 10.2 to 11.9 GB (it copies and
+normalises the 6.1 GB input; the memory-mapped input counts in RSS as page cache).
+
+**This is the one bar the real data fails.** The defaults pass the spec 6.2 recall bar (0.90) with 0.927, but
+on synthetic data (S14) the same defaults gave 0.9994. Real 1,536-d embeddings are much harder for the
+partitioned search: the true neighbours of a row are spread over more cells than 8 probes reach, and one
+refinement pass does not recover them. pynndescent's recall holds up, so at equal recall the crate is
+slower: at 0.912 (pynndescent at 16, 76.8 s) the crate's best point is 4 probes with 2 refinement passes,
+126.7 s at 0.9118, **1.65 times**; at the defaults' 0.927 it is about 1.8 times (pynndescent would need about
+80 s there); at 0.956 (16 probes, 251.4 s) pynndescent reaches 0.978 in 88.6 s, **more than 2.8 times**. A
+second refinement pass costs about as much recall per second as more probes (4 : 1 to 4 : 2 adds 0.028 in
+21 s; 4 : 1 to 8 : 1 adds 0.043 in 42 s), so no setting of the two closes the gap.
+Spec 5.4's bar is "no slower at equal recall", so this is **not met** on DBpedia. On S14's synthetic 1M x 768 it
+was met (0.63 times at 0.99).
+
+### HDBSCAN on the same 5-D layout
+
+The 5-D layout of the seed-1 graph (`public graph --layout5`, 146.8 s), saved and clustered by all three with
+`min_cluster_size` 100 and `min_samples` 10 (hdbscan's `min_samples` 9, since it does not count the point
+itself). Agreement is the ARI with ours over all 1M rows, noise as one class.
+
+| | Seconds | Clusters | Noise | ARI with ours (NMI) | Load |
+|---|---|---|---|---|---|
+| rzn_cluster (graph path) | 18.73 and 18.38 | 1,015 | 418,527 | | 7.1 to 7.9 |
+| fast_hdbscan 0.3.4 | 11.09 | 1,010 | 420,374 | 0.932 (0.962) | 6.8 to 7.2 |
+| hdbscan 0.8.44 | 62.54 | 1,061 | 427,650 | 0.840 (0.934) | 4.1 to 6.8 |
+
+Ours is 0.30 times hdbscan (the bar is "no slower": **met**) and 1.66 times fast_hdbscan (recorded; within
+the owner's 2 times). In S14 on the Mac ours was 0.71 to 0.76 times fast_hdbscan; on this box fast_hdbscan is
+relatively faster.
+
+Seeded umap-learn at 1M was not run (S14: it had not finished its spectral start after 94 minutes), so there
+is no end-to-end Python time at 1M; at 200k it is below (arXiv).
+
+### Full against int8, Matryoshka 512 and 256: agreement and the seed floor
+
+Each run is compared with the full-dimension seed-1 run by the crate's `compare` (`public compare`) over all
+1M rows: ARI with noise as one class, ARI over rows that are noise in neither run, and the Jaccard overlap of
+each seed-1 cluster with its best match in the other run (mean, size-weighted mean, and the share of clusters
+matched at 0.5 or more). kNN overlap is the mean share of a row's 15 neighbours that the two graphs share.
+**The seed floor** is the same comparison between two full-dimension runs that differ only in the seed: a
+reduced run inside it cannot be told apart from a reseed.
+
+| Against full, seed 1 | ARI all rows | ARI clustered rows | Jaccard mean / weighted | Clusters matched at 0.5 | kNN overlap | Recall at 15 vs exact at 1,536 |
+|---|---|---|---|---|---|---|
+| **Full, seed 2 (the seed floor)** | **0.627** | **0.964** | 0.704 / 0.758 | 79.9% | **0.948** | 0.9255 |
+| **int8 working copy** | **0.716** | **0.950** | 0.777 / 0.802 | 87.1% | **0.978** | 0.9243 |
+| Matryoshka 512 | 0.559 | 0.938 | 0.646 / 0.693 | 73.8% | 0.767 | |
+| Matryoshka 256 | 0.442 | 0.786 | 0.540 / 0.604 | 59.8% | 0.619 | |
+
+- **int8 is inside the seed floor**: 97.8% of neighbours kept (against 94.8% between seeds), recall 0.924
+  against 0.927, ARI 0.716 / 0.950 against the floor's 0.627 / 0.964, and 87% of clusters matched at 0.5
+  or more. This repeats ruling R9's finding at 1M on another model. Its all-rows ARI is above the floor
+  because it shares the seed with the reference run: only the data changed.
+- **512 is just outside the seed floor, 256 well outside.** At 512 the clusters agree almost as well as a
+  reseed on the clustered rows (0.938 against 0.964), but a quarter of the 15 neighbours change (0.767
+  against 0.948) and the all-rows ARI falls from 0.627 to 0.559. This matches ruling R9 on EmbeddingGemma 2
+  (512 "at the edge", 256 outside), now on a second model and at 1M.
+- The seed floor is one pair of seeds; R9 used four. The all-rows ARI is low even between seeds because
+  about 43% of the rows are noise and the noise/cluster boundary moves.
+
+### With the crate's old default `min_cluster_size` 10
+
+The same full-dimension run with `min_cluster_size` 10 and `min_samples` 10 (the crate's default before
+ruling R12; run before the P1 merge, while the bench was being rebuilt beside it, so its time is not clean):
+365.4 s, **7,566 clusters, 49.0% noise**, against 1,018 clusters and 44.2% noise at 100 / 10. R12's
+scaling is what keeps the map at about a thousand topics at 1M.
+
+### Example topics
+
+From the full-dimension seed-1 run: for each of the 10 nodes of the top tree level, its largest cluster, with
+the crate's c-TF-IDF keywords (top 8 of 10; title and text tokenised together, scikit-learn's English stop
+words removed, terms in at least 20 documents) and the title of the cluster's first representative (the
+member nearest the centroid). Sizes are rows; the node size is the top-level node's.
+
+| Top node (rows) | Cluster (rows) | Keywords | Representative |
+|---|---|---|---|
+| 0 (83,191) | 51 (6,850) | josé, spanish, juan, mexican, manuel, carlos, president, portuguese | Manuel Caballero |
+| 3 (78,303) | 71 (9,334) | parish, england, civil, village, miles, yorkshire, railway, hamlet | Stretton, East Staffordshire |
+| 4 (75,607) | 112 (7,677) | musician, guitarist, songwriter, drummer, jazz, singer, band, vocalist | Brian Ray |
+| 2 (68,909) | 52 (4,873) | arena, stadium, team, hockey, league, soccer, baseball, home | Milwaukee Mustangs (1994–2001) |
+| 5 (66,769) | 68 (4,678) | licensed, channel, transmitter, radio, station, broadcasting, owned, digital | WOC (AM) |
+| 7 (64,129) | 132 (5,628) | prefecture, km², persons, density, japan, estimated, chō, total | Shikishima, Yamanashi |
+| 6 (39,799) | 123 (2,922) | mathematics, theorem, theory, algebra, algebraic, function, topology, graph | K-theory |
+| 1 (37,008) | 23 (9,847) | film, directed, starring, comedy, stars, drama, screenplay, written | Touch (1997 film) |
+| 9 (23,622) | 96 (11,305) | band, album, metal, released, rock, punk, vocals, studio | Anyone |
+| 8 (21,008) | 156 (5,428) | plants, flowering, genus, plant, species, native, leaves, flowers | Gymnanthes |
+
+The int8 run's picks share seven representatives with these (Manuel Caballero, Touch, K-theory, Milwaukee
+Mustangs, Gymnanthes, Shikishima, Stretton) and add Australian suburbs and cricketers. The truncated runs find
+the same kinds of topic: at 512 the same top-level picks include US politicians
+(governor, republican, senator), software (programming, windows, java), English parishes, Japanese towns,
+films and flowering plants; at 256, schools (school, college, students) and languages (language, spoken,
+ethnic) appear among the largest. Cluster sizes run from 100 (the minimum) to 11,305, median 227.
+
+## arXiv 2.25M x 768: clusters against the human categories
+
+**All 2,254,000 rows were fitted.** The planner's default `fit_cap` (1,000,000, provisional until eval E3)
+would fit 1M and place the rest; its memory estimate for a full fit was 1.6 GB of working memory within
+14.4 GB available, so the run raised `fit_cap` to 2,254,000 (`public plan 2254000 768 --fit-cap 2254000`):
+
+```
+rule 1: 2254000 fitted rows, above 30000: partitioned kNN with 8 probes
+rule 2: peak 1.6 GB within 14.4 GB available (16.4 GB RAM less 2.0 GB reserve); 600 bytes per fitted row (measured in S14)
+rule 3: full dimension 768: no reduction (it fits)
+rule 7: 2254000 fitted rows, above 5000: graph HDBSCAN
+rule 8: estimated 661.3 s at 629 GFLOP/s (time constants measured in S14 on an M1 Pro)
+```
+
+HDBSCAN at the crate's default (ruling R12, merged in P1): `min_cluster_size` 100, `min_samples` 10. Code at
+the P1 merge (`2a258ba`).
+
+| Stage | Seconds |
+|---|---|
+| Read 6.9 GB / guards | 7.3 / 1.0 (928 exact duplicates collapsed, none excluded) |
+| kNN (Partition / Neighbors / Refine) | 294.8 (14.8 / 210.9 / 69.1) |
+| 2-D map | 213.7 |
+| 5-D clustering space | 430.3 |
+| HDBSCAN | 53.7 |
+| Describe | 0.5 |
+| **topic_map** | **993.0** (load 6.4 at the start, 4.9 at the end) |
+
+Peak heap 8.342 GB = input 6.924 GB + working 1.418 GB, **629 bytes per row** (spec 5.3 target 700 x n +
+0.5 GB = 2.08 GB: met). The planner's time was 1.5 times low (661 s against 993 s): the layout epochs slow
+down per row as the arrays outgrow the cache (S14 saw the same at 5M). Result: **1,822 clusters, 60.7% noise**
+(1,368,031 rows); cluster sizes 100 to 13,394, median 214.
+
+### Scores
+
+Labels: the archive (37 in these rows) and the first category (171). Two ways to treat HDBSCAN's noise:
+**clustered rows only** (the 39.3% of rows in a cluster; the labels of noise rows are not used), and **noise
+as one class** (every row; noise is one more predicted cluster). Tree levels label each clustered row with
+its node; noise stays noise. The default tree has 50 and 10 nodes; a second tree was cut from the same
+clusters at 171 and 37 nodes, the numbers of categories and archives (`public tree`, 0.34 s).
+
+| Partition | Against | ARI clustered rows | NMI clustered rows | ARI noise one class | NMI noise one class |
+|---|---|---|---|---|---|
+| 1,822 clusters | archive | 0.022 | 0.397 | -0.001 | 0.253 |
+| 1,822 clusters | category | 0.105 | 0.569 | 0.004 | 0.330 |
+| Tree, 171 nodes | category | 0.189 | 0.566 | 0.006 | 0.305 |
+| Tree, 50 nodes | category | 0.237 | 0.536 | 0.008 | 0.271 |
+| Tree, 50 nodes | archive | 0.163 | 0.458 | 0.008 | 0.247 |
+| Tree, 37 nodes | archive | 0.180 | 0.457 | 0.009 | 0.242 |
+| Tree, 10 nodes | archive | **0.316** | 0.460 | 0.024 | 0.217 |
+| Tree, 10 nodes | category | 0.140 | 0.430 | 0.010 | 0.198 |
+
+How to read it:
+
+- **NMI is the steadier measure here** (0.40 to 0.57 on clustered rows). ARI counts pairs, so it punishes a
+  partition much finer than the labels (1,822 clusters against 37 archives scores 0.02 even if every cluster
+  sat inside one archive) and rewards matching granularity: the best ARI against the archive is the
+  10-node level (0.316), against the category the 50-node level (0.237).
+- **With noise as one class both scores collapse** (ARI near 0): 61% of rows fall in one predicted class
+  that spans every archive. Noise is not a topic; on this data HDBSCAN at R12's settings leaves most abstracts
+  unassigned, and a map that must label every paper would need the noise placed (for example by `place`
+  or a nearest-cluster vote), which this run did not do.
+- The categories are not a topic gold standard: a paper's primary category is its author's choice, the
+  archives overlap (math-ph and math, cond-mat and physics, cs.LG and stat.ML) and abstracts about the same
+  method sit in different archives. The numbers below compare tools on the same labels rather than
+  measuring an absolute.
+
+### Against Python on a 200,000-row sample
+
+A fixed-seed sample (NumPy `default_rng(18)`, 200,000 rows sorted, `public score.py sample`), the same file
+for both sides. Python follows the owner's pipeline: pynndescent (16 neighbours, cosine), umap-learn 5-D
+(`min_dist` 0) from that graph, then fast_hdbscan and hdbscan at the same R12 settings (67 / 10). The crate
+runs its whole `topic_map` (which also builds the 2-D map and the tree; Python builds neither).
+
+| | kNN s | 5-D layout s | HDBSCAN s | Total s | Clusters | Noise | ARI / NMI vs category (clustered rows) | ARI / NMI vs archive (clustered rows) |
+|---|---|---|---|---|---|---|---|---|
+| rzn_cluster `topic_map` | 10.4 | 12.0 | 2.2 | **34.3** (2-D map 9.6 included) | 309 | 55.7% | 0.257 / 0.611 | 0.071 / 0.456 |
+| Python, umap-learn unseeded (8 threads) + fast_hdbscan | 4.6 | 46.3 | 1.0 | **51.8** | 255 | 53.3% | 0.388 / 0.620 | 0.139 / 0.475 |
+| Python, umap-learn unseeded + hdbscan | 4.6 | 46.3 | 8.4 | 59.2 | 285 | 55.7% | 0.261 / 0.611 | 0.075 / 0.461 |
+| Python, umap-learn seeded (`random_state` 1, so 1 thread) + fast_hdbscan | 6.0 | 152.6 | 1.0 | **159.6** | 262 | 52.1% | 0.385 / 0.615 | 0.133 / 0.469 |
+| Python, umap-learn seeded + hdbscan | 6.0 | 152.6 | 7.9 | 166.5 | 243 | 45.4% | 0.305 / 0.612 | 0.482 / 0.511 |
+
+Load 1.4 to 6.8. Python's peak RSS was 2.0 GB; the crate's heap 0.76 GB (input 0.61 GB). With noise as one
+class all rows score ARI 0.008 (crate), 0.015 (fast_hdbscan), 0.007 (hdbscan) against the category.
+
+- **Quality is on a par.** The crate's clusters score the same as hdbscan's on the same kind of layout (ARI
+  0.257 against 0.261, NMI 0.611 both); fast_hdbscan's 255 clusters score higher on ARI (0.388) at the same
+  NMI (0.620), because its partition is coarser (ARI rewards that, see above). How far ARI moves with the
+  partition shows in hdbscan on the seeded layout: 243 clusters, archive ARI 0.482 against 0.075 on the
+  unseeded one, at about the same NMI (0.511 against 0.461). Crate against Python fast_hdbscan: ARI 0.535
+  (unseeded) and 0.545 (seeded) over all rows, 0.637 and 0.660 over rows clustered by both.
+- **Speed.** End to end the crate takes 0.66 times the unseeded Python pipeline and 0.21 times the seeded
+  one (the equal-quality comparison of spec 5.4, since only a seeded umap-learn run is reproducible), while
+  also building the 2-D map. Its kNN step is 2.3 times pynndescent's (10.4 s against 4.6 s; recall not measured at 200k), as on
+  DBpedia above. Its layout is 3.9 times faster than unseeded umap-learn.
+
+## Code versions and what was not done
+
+- DBpedia full, seed 2, 512, 256 and the old-default run used the crate at `b4f73f0` (before the P1
+  merge); the int8 run, the arXiv runs and the later kNN points used `2a258ba` (P1 merged: int8 and R12).
+  The full seed-1 run was repeated at `2a258ba`: byte-identical labels (ARI 1.0), 349.7 s against 376.2 s
+  (the spread between runs of the same code here is about 7%).
+- The kNN recall of the Python side at 200k was not measured; only DBpedia has recall for both.
+- Seeded umap-learn at 1M was not run (S14: unfinished after 94 minutes), so there is no Python end to end at
+  1M, and the DBpedia layouts were not compared with umap-learn's.
+- The noise rows were not placed on the map for the arXiv scores; only "clustered rows" and "noise as one
+  class" are reported.
+- One seed pair gives the seed floor (R9 used four).
