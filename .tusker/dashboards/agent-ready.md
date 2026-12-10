@@ -6,6 +6,6 @@
 
 | Task | Priority | Next action |
 |---|---|---|
-| [[CLU-T-0003]] |  | Implement the contract, commit, then run tusker done. |
+| [[CLU-T-0005]] |  | Implement the contract, commit, then run tusker done. |
 
 <!-- tusker:generated:end -->
