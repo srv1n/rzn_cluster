@@ -452,3 +452,103 @@ Same pipeline, 5-D layout, `OwnOnce`, 3 seeds:
 - Larger `min_cluster_size` is more reproducible and agrees more with the original vectors, with the least
   noise near 25. `min_cluster_size` 10 stays the default (BERTopic's, spec 2.6) because S8 builds the topic
   tree from these clusters; whether it should scale with n is left to the planner with the rule above.
+
+## S13: planner, `topic_map` and the control audit (`src/plan.rs`, `src/topic_map.rs`, spec 2.14, 3, 6.3)
+
+**Machine (ruling R3).** `Machine::detect(ram_cap)` measures total RAM and cores with no dependency and no
+`unsafe`: cores from `std::thread::available_parallelism` (it honours affinity and cgroup CPU quotas on Linux,
+and does not change with the Rayon pool, so a plan is the same at 1 and 8 threads); RAM from `MemTotal` in
+`/proc/meminfo`, lowered to the process's cgroup limit (v2 `memory.max` of the group named in
+`/proc/self/cgroup`, then the root `memory.max`, then v1 `memory.limit_in_bytes`) on Linux, from
+`/usr/sbin/sysctl -n hw.memsize` on macOS, and from PowerShell's `Win32_ComputerSystem.TotalPhysicalMemory`
+on Windows (R3 names Windows; `GlobalMemoryStatusEx` would need `unsafe` FFI, so a child process it is;
+untested here, no Windows machine). Elsewhere `total_ram()` is `None` and `detect` asks for a cap. A caller's
+cap always wins when lower. `calibrate()` times the kernel as the crate uses it (single-threaded 1,024 by 768
+blocks in parallel on the current pool, best of 3 rounds after a warm-up, about 0.2 s): 450 to 457 GFLOP/s on
+the M1 Pro at load 7 to 10.
+
+**Planner.** `plan(n, d, machine, budget, hints)` is a pure function (no clock, no probe; same inputs give the
+same plan, notes included). Rules as spec 2.14 with R2 (no PCA: candidates are the full dimension, then the
+Matryoshka sizes of `Hints` from the largest, not below `min_dim`) and R4 (sampling only above `fit_cap`;
+at or below it every row is fitted even when nothing fits, and rule 6's note says so):
+
+| Rule | Implemented as | Threshold (default) |
+|---|---|---|
+| 1 | Supplied neighbours: `knn: None` (and no reduction or sampling: the graph fixes the rows). Else fitted rows at most `exact_below`: `Exact`, else `Partitioned` with `probes`. | 30,000 and 8 (S3) |
+| 2 | peak = working copy + `bytes_per_row` x fitted rows + cores x (gathered 1,024-row block + 4,096-row cell + one 1,024 x 4,096 output block) x 4 bytes, plus one placement chunk (32,768 rows: raw and reduced values, neighbour lists) when sampling. Working copy: the sample (fit x m x 4) when sampling; else n x m x 4 when truncating or when the input is not in RAM (`Machine::input_in_ram = false`, a memory-mapped file); else 0. Must be at most RAM less `reserve_bytes`. | 700 bytes per row, 2 GB reserve: **provisional** (S14) |
+| 3 | Full dimension when rule 2 and the budget hold. | |
+| 4 | Else the largest allowed Matryoshka size that satisfies both; the note compares the full dimension's need with the limit. | `min_dim` 256: **provisional** (E1) |
+| 6 | Above `fit_cap`: fit on `fit_cap` rows at the first size that fits; if none fits, the largest sample that fits at the smallest size (binary search, at least `k + 1`). | `fit_cap` 1,000,000: **provisional** (E3) |
+| 7 | Fitted rows at most `hdbscan_exact_below`: `HdbscanPath::Exact`, else `Graph` (S7's `HdbscanPath`). | 30,000 (S6, S7) |
+| 8 | Seconds from operation counts: kNN (exact `2 f^2 m`; partitioned: training, assignment, join over `probes + 1` cells, refinement at a quarter of the kernel rate) and the layout starts at `kernel_gflops`; two layouts at `epoch_core_seconds` per node and epoch; HDBSCAN at `pair_core_seconds` per pair (exact) or `graph_row_core_seconds` per row; one pass over the input at `copy_bytes_per_second`; placing the rest (search and a third of the epochs). `None` without a kernel rate; a budget without a rate is ignored with a note. | 1e-6, 4e-9, 1e-5, 5e9: **provisional** (S14) |
+
+Every rule that fires adds a `PlanNote { rule, value, limit, text }` with the two numbers it compared, for
+example `rule 4: full dimension needs 4.0 GB, 3.0 GB available; truncated to 256, min_dim 256 (provisional
+until E1)`; a threshold at its provisional default says so in the note. With the input in RAM, truncation
+costs memory (a copy where the full dimension needs none), so only time can make it worth it; with a mapped
+input it shrinks the copy. A sampled fit at full dimension needs no copy of all rows (the rest are placed
+chunk by chunk, read in row order), so above `fit_cap` the plan usually keeps full precision.
+
+**`topic_map`.** Validate every parameter; plan (unless a `Plan` is given; the machine is measured unless
+given; with a budget and no kernel rate, `calibrate` runs first); reduce or copy when the plan says so; draw
+the sample when `fit_rows` is below the non-excluded rows (seeded partial Fisher-Yates over those rows,
+stream `(seed, Place, u64::MAX)`, sorted, copied and truncated chunk by chunk through `reduce`, exactly as
+`place` reduces new rows); then on the fitted vectors: `knn_graph` (the plan's method and probes), the 2-D
+map, the clustering space (default `ClusterSpace::Layout` 5-D, `min_dist` 0, its seed mixed from the
+control's; or `ClusterSpace::Map`), `hdbscan` with the plan's path (the one call, in `cluster`), centroids,
+the topic tree, representatives and `MapModel::new` with the tree as parent arrays. A sampled fit then places
+every other non-excluded row with `place` in chunks of 32,768 rows in row order (a placement depends on its
+row alone, so chunking changes nothing) and merges coordinates, labels and strengths; representatives come
+from fitted rows. `TopicMap::report` (`MapReport`) holds the input report (rows the reduction excluded added,
+original reasons kept), the plan with its notes, `Origin::{Fitted, Placed, Excluded}` per row and the build's
+own placement `Drift`.
+
+- Degenerate input (fewer than `k + 1` distinct kept fitted rows, spec 2.11): every kept row `Noise` at
+  (0, 0), excluded rows NaN, `TopicTree::default()` (no levels), no representatives, a model with no node
+  (it places every new row as noise at the origin), `report.input.degenerate` = `NoRows`, `SinglePoint` or
+  the new `TooFewRows { need, got }`. A fit step that still returns `TooFewPoints` (a near-duplicate
+  collapse that leaves too few rows) takes the same path. Too little weight for `min_samples` or
+  `min_cluster_size` is not degenerate: the map is built and every row is noise.
+- Cluster ids run in the order of each cluster's smallest fitted row (with sampling a placed row can come
+  first); the model, tree and representatives use the same ids.
+- The model's fitted vectors for later `place` calls: `v` itself (no reduction, no sampling), else the rows
+  marked `Origin::Fitted`, in row order, reduced with the plan's reduction (tested in
+  `fit_on_a_sample_places_the_rest`: placing every row again reproduces the build's coordinates and labels).
+- A caller graph (`TopicMapParams::neighbors`) skips the kNN step and is refused with a plan that reduces or
+  samples.
+- Progress: a stage that runs more than once (the two layouts' fuzzy graph, start and epochs; `Partition`
+  when the model builds cells) is relayed cumulatively, so `done` never decreases and its total grows when
+  the next run starts. Copying the sample reports `Reduce`, placing the rest reports `Place` in rows.
+- S7's note on the layout kNN's refinement pass (quadratic in k): left as is. `HdbscanParams` has no knob for
+  the graph path's `refine`, changing it means editing `hdbscan/` and re-running the graph-path bar, and at
+  the pipeline default (`min_cluster_size` 10, k = 20) the whole call took 1.2 s on 160,837 rows in S7.
+
+**Control audit (spec 6.3), `tests/audit.rs`.** Every public function that takes a `Control` (k-means, both
+kNN paths and the near-duplicate repair, `reduce`, `layout` with both optimisers, both HDBSCAN paths,
+`representatives`, `place`, `MapModel::new` building cells, `topic_map` plain and sampled-and-reduced):
+identical `Debug` bytes at 1 and 8 threads; progress at 8 threads never decreases per stage and ends at its
+total; with the flag already set, `Cancelled` and no report with `done > 0`; with the flag set from the
+progress callback at reports 1, 1/4, 1/2, 3/4 and the second-to-last, `Cancelled` with at most one further
+unit of progress at 1 thread (0 for all but HDBSCAN, 1 there). The functions without a `Control`
+(`Vectors::new`, `KnnGraph::from_parts`, `centroids`, `topic_tree`, `keywords`, `segment`, `compare`,
+`staleness`, `plan`): identical bytes at 1 and 8 threads. 192 generated inputs (n 0 to 300 around k, d 1, 2
+and 8, NaN, infinities, zero, constant and huge rows, half duplicated, all identical) under both metrics:
+`topic_map` and `place` (13 inputs of the same dimension placed on each model) always `Ok`, excluded rows NaN, degenerate
+ones noise at the origin. Every parameter at 0 and at its maximum (loop counts excepted; `tests/audit_params.rs`) through
+`topic_map` and through each step: an error or a result, never a panic, also under the test profile with
+overflow checks. A `tracing::Subscriber` written in the test, run alone in a child process (callsite interest
+is global), sees exactly one info span per stage for a plain build (`topic_map`, `plan`, `guard` for the
+input and the clustering space's points, `knn`, `fuzzy_graph`, `layout_init` and `layout` twice (map and
+clustering space), `hdbscan` with `core_distances`, `spanning_tree` and `condense`, `centroids`,
+`topic_tree`, `representatives`), plus `sample`, `place_rest` and `place` for a sampled build. A child
+process running every public function prints nothing on standard output or error, and no print macro
+appears in library code.
+
+**Fixed in other modules by the audit:** `reduce` did one full block before reading a pre-set cancel flag
+(added the check after the tracker starts); the near-duplicate repair search reported a second `Neighbors`
+run within `knn_graph`, so `done` went back to 0 (new `Stage::Repair`, id 14); integer overflow with a
+parameter at `usize::MAX` in `knn_graph` (`k + 1`), `hdbscan` (`graph_neighbors + 1`, `2 x min_samples`),
+`representatives` (`per_cluster + random` capacity), `segment` (`g + window`, `2 x min_len`), `place`
+(`probes + 1`) and `staleness` (`fit_rows + placed`): saturating arithmetic. Shared files: `Degenerate::TooFewRows`
+(`guard.rs`), `TopicTree: Default` (`tree.rs`), `LayoutParams::validate` and `place::merged_report` made
+crate-visible.

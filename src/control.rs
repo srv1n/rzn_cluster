@@ -72,6 +72,8 @@ pub enum Stage {
     Refine,
     /// Choosing representative rows.
     Describe,
+    /// Searching again the neighbour lists that lost an entry when near duplicates were collapsed.
+    Repair,
 }
 
 impl Stage {
@@ -91,6 +93,7 @@ impl Stage {
             Stage::Place => 11,
             Stage::Refine => 12,
             Stage::Describe => 13,
+            Stage::Repair => 14,
         }
     }
 }

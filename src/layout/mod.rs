@@ -71,7 +71,7 @@ impl Default for LayoutParams {
 }
 
 impl LayoutParams {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.dim == 0 {
             return invalid("dim", "must be at least 1");
         }

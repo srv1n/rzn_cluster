@@ -128,7 +128,7 @@ pub fn segment(passages: &Vectors, p: &SegmentParams) -> Result<Vec<usize>> {
                 add(&mut before, g - w, -1.0);
             }
             add(&mut after, g, -1.0);
-            if g + w < m {
+            if g.saturating_add(w) < m {
                 add(&mut after, g + w, 1.0);
             }
         }
@@ -175,7 +175,7 @@ pub fn segment(passages: &Vectors, p: &SegmentParams) -> Result<Vec<usize>> {
             stack.push((e[0], e[1]));
         }
         while let Some((a, b)) = stack.pop() {
-            if b - a <= max_len || b - a < 2 * p.min_len {
+            if b - a <= max_len || b - a < p.min_len.saturating_mul(2) {
                 continue;
             }
             let mut best = a + p.min_len;
