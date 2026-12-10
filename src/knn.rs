@@ -71,9 +71,11 @@ pub struct KnnParams {
     /// lists as they are.
     pub refine: usize,
     /// Neighbours kept per node while a partitioned graph is built (at least `k`); the nearest `k` of
-    /// them are returned. Recall rises with it and so does the descent's time, about with its square.
-    /// Default 64, for the 0.99 recall eval E2 asks for (S19, `docs/BENCHMARKS.md`: 200,000 arXiv rows
-    /// reach 0.99 at 48; 1,000,000 DBpedia rows, which are harder, 0.985 at 64).
+    /// them are returned. Recall, time and memory rise with it: the descent's time a little slower than
+    /// its square, its working memory by about 17 to 24 bytes per row and entry. Default 64, the largest
+    /// pool whose working memory meets spec 5.3 at 1M rows (S19, `docs/BENCHMARKS.md`: 1.19 GB on DBpedia
+    /// against the 1.2 GB target). It reaches eval E2's 0.99 recall on 200,000 arXiv rows (0.996) but not
+    /// on 1M DBpedia rows (0.984; 0.99 there needs 80, at 1.57 GB).
     pub pool: usize,
 }
 
@@ -289,7 +291,7 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
             cells.search(v, &sq, p.probes, None, p.k, true, c)?
         } else {
             // Lists of `pool` entries from the cell search, improved by NN-Descent, then cut to k.
-            let pool = p.pool.clamp(p.k, n - 1);
+            let pool = p.pool.max(p.k).min(n - 1);
             let (mut ids, mut dist) = cells.search(v, &sq, p.probes, None, pool, false, c)?;
             let dp = descent::DescentParams { rounds: p.refine, sample: pool, delta: DESCENT_DELTA };
             descent::descent(v, &sq, &mut ids, &mut dist, pool, dp, &cells.members, c)?;

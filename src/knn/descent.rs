@@ -73,17 +73,14 @@ pub(super) fn descent(
         // in an earlier round) and new ones. A forward entry kept in its own node's new set is joined now
         // and becomes old; a new entry not kept stays new for a later round.
         let salt = round as u64;
-        let fold = Csr::entries(ids, &fresh, kk, false)?;
-        let rold = fold.reverse(s, salt)?;
-        let olds = Csr::select(&fold, &rold, s, salt, None)?;
-        drop((fold, rold));
-        let fnew = Csr::entries(ids, &fresh, kk, true)?;
-        if fnew.ids.is_empty() {
+        if !ids.iter().zip(&fresh).any(|(&j, &f)| f && j != NONE) {
             break;
         }
-        let rnew = fnew.reverse(s, salt)?;
-        let news = Csr::select(&fnew, &rnew, s, salt, Some((ids, &mut fresh, kk)))?;
-        drop((fnew, rnew));
+        let (rold, rnew) = Csr::reverse(ids, &fresh, kk, s, salt);
+        let olds = Csr::select(&Fwd { ids, fresh: &fresh, kk, new: false }, &rold, s, salt);
+        drop(rold);
+        let news = Csr::select_new(ids, &mut fresh, kk, &rnew, s, salt);
+        drop(rnew);
         let t1 = t0.elapsed().as_secs_f64();
         let (mut changed, mut proposed) = (0usize, 0usize);
         let (mut tj, mut ta, mut pairs) = (0f64, 0f64, 0f64);
@@ -111,6 +108,7 @@ pub(super) fn descent(
                     work += (sc.new.len() * (sc.new.len() + sc.old.len())) as f64;
                     local_join(v, sq, ids_r, dist_r, kk, &mut sc, &mut out)?;
                 }
+                out.shrink_to_fit();
                 Ok((out, work))
             };
             let ups: Vec<(Proposals, f64)> = batch.par_chunks(TASK).map(job).collect::<Result<_>>()?;
@@ -143,10 +141,12 @@ struct Scratch {
     worst: Vec<f32>,
 }
 
-/// Lists of node ids per node, without padding: node `u`'s are `ids[off[u]..off[u + 1]]`.
+/// Lists of node ids per node, without padding, in parts of `block` nodes each kept as built (no copy
+/// into one array, so building does not hold the lists twice): node `u`'s are, in part `u / block` and
+/// with `i = u % block`, `ids[off[i]..off[i + 1]]`.
 struct Csr {
-    off: Vec<usize>,
-    ids: Vec<u32>,
+    block: usize,
+    parts: Vec<(Vec<u32>, Vec<u32>)>,
 }
 
 /// The priority of the pair (a, b) in a round: a hash, the same from either end.
@@ -165,11 +165,13 @@ const CHUNK: usize = 4096;
 
 impl Csr {
     fn of(&self, u: usize) -> &[u32] {
-        &self.ids[self.off[u]..self.off[u + 1]]
+        let (off, ids) = &self.parts[u / self.block];
+        let i = u % self.block;
+        &ids[off[i] as usize..off[i + 1] as usize]
     }
 
     /// Lists built per chunk of nodes in parallel and joined in node order.
-    fn build(n: usize, f: impl Fn(usize, &mut Vec<u32>) + Sync) -> Result<Csr> {
+    fn build(n: usize, f: impl Fn(usize, &mut Vec<u32>) + Sync) -> Csr {
         let parts: Vec<(Vec<u32>, Vec<u32>)> = (0..n.div_ceil(CHUNK))
             .into_par_iter()
             .map(|ch| {
@@ -182,92 +184,106 @@ impl Csr {
                 (lens, out)
             })
             .collect();
-        Self::join(n, parts)
+        Self::join(CHUNK, parts)
     }
 
-    fn join(n: usize, parts: Vec<(Vec<u32>, Vec<u32>)>) -> Result<Csr> {
-        let total: usize = parts.iter().map(|p| p.1.len()).sum();
-        let mut off = try_vec(n + 1, 0usize)?;
-        let mut ids = try_vec(total, NONE)?;
-        let (mut u, mut at) = (0, 0);
-        for (lens, part) in parts {
-            for l in lens {
-                off[u + 1] = off[u] + l as usize;
-                u += 1;
-            }
-            ids[at..at + part.len()].copy_from_slice(&part);
-            at += part.len();
-        }
-        Ok(Csr { off, ids })
+    /// Parts of (list lengths, ids), `block` nodes each, into lists: lengths become offsets and the ids
+    /// are trimmed to their length.
+    fn join(block: usize, parts: Vec<(Vec<u32>, Vec<u32>)>) -> Csr {
+        let parts = parts
+            .into_par_iter()
+            .map(|(lens, mut ids)| {
+                let mut off = Vec::with_capacity(lens.len() + 1);
+                off.push(0u32);
+                let mut at = 0u32;
+                for l in lens {
+                    at += l;
+                    off.push(at);
+                }
+                ids.shrink_to_fit();
+                (off, ids)
+            })
+            .collect();
+        Csr { block, parts }
     }
 
-    /// Each node's list entries that are new (`new`) or old.
-    fn entries(ids: &[u32], fresh: &[bool], kk: usize, new: bool) -> Result<Csr> {
-        Self::build(ids.len() / kk, |u, out| {
-            let (li, lf) = (&ids[u * kk..(u + 1) * kk], &fresh[u * kk..(u + 1) * kk]);
-            out.extend(li.iter().zip(lf).take_while(|(j, _)| **j != NONE).filter(|(_, f)| **f == new).map(|(j, _)| *j));
-        })
-    }
-
-    /// The reverse lists, each the `s` of lowest priority (then lowest id). Built in fixed ranges of
-    /// targets, each scanning all entries in node order.
-    fn reverse(&self, s: usize, salt: u64) -> Result<Csr> {
-        let n = self.off.len() - 1;
+    /// The reverse lists of the old and of the new list entries, each list the `s` entries of lowest
+    /// priority (then lowest id). Built in fixed ranges of targets, each scanning all entries once in node
+    /// order.
+    fn reverse(ids: &[u32], fresh: &[bool], kk: usize, s: usize, salt: u64) -> (Csr, Csr) {
+        let n = ids.len() / kk;
         let per = n.div_ceil(RANGES).max(1);
-        let parts: Vec<(Vec<u32>, Vec<u32>)> = (0..RANGES)
+        // Entries of each kind, to size each range's vectors near their need (targets spread about evenly
+        // over the ranges) instead of growing them by doubling.
+        let all = ids.par_iter().filter(|&&j| j != NONE).count();
+        let new_all = fresh.par_iter().filter(|&&f| f).count();
+        let room = |t: usize| t / RANGES + t / (RANGES * 8) + 64;
+        type Part = ((Vec<u32>, Vec<u32>), (Vec<u32>, Vec<u32>));
+        let parts: Vec<Part> = (0..RANGES)
             .into_par_iter()
             .map(|r| {
                 let (lo, hi) = (r * per, ((r + 1) * per).min(n));
-                let mut ent: Vec<(u32, u64)> = Vec::new();
-                if lo < hi {
-                    for u in 0..n {
-                        for &t in &self.ids[self.off[u]..self.off[u + 1]] {
-                            let t = t as usize;
-                            if t >= lo && t < hi {
-                                let key = u64::from(priority(u as u32, t as u32, salt)) << 32 | u as u64;
-                                ent.push((t as u32, key));
-                            }
+                if lo >= hi {
+                    return Default::default();
+                }
+                // (target - lo, source) packed, one vector per kind.
+                let (mut old, mut new) = (Vec::with_capacity(room(all - new_all)), Vec::with_capacity(room(new_all)));
+                for u in 0..n {
+                    let (li, lf) = (&ids[u * kk..(u + 1) * kk], &fresh[u * kk..(u + 1) * kk]);
+                    for (&t, &f) in li.iter().zip(lf) {
+                        if t == NONE {
+                            break;
+                        }
+                        let t = t as usize;
+                        if t >= lo && t < hi {
+                            let e = ((t - lo) as u64) << 32 | u as u64;
+                            if f { new.push(e) } else { old.push(e) }
                         }
                     }
                 }
-                ent.sort_unstable();
-                let mut lens = vec![0u32; hi.saturating_sub(lo)];
-                let mut ids = Vec::new();
-                for &(t, key) in &ent {
-                    let c = &mut lens[t as usize - lo];
-                    if (*c as usize) < s {
-                        *c += 1;
-                        ids.push(key as u32);
+                let mut keys = Vec::new();
+                let mut lists = |mut ent: Vec<u64>| {
+                    ent.sort_unstable();
+                    let mut lens = vec![0u32; hi - lo];
+                    let mut out = Vec::new();
+                    for group in ent.chunk_by(|a, b| a >> 32 == b >> 32) {
+                        let t = (group[0] >> 32) as usize;
+                        if group.len() <= s {
+                            out.extend(group.iter().map(|&e| e as u32));
+                            lens[t] = group.len() as u32;
+                        } else {
+                            let tg = (t + lo) as u32;
+                            keys.clear();
+                            keys.extend(
+                                group
+                                    .iter()
+                                    .map(|&e| u64::from(priority(e as u32, tg, salt)) << 32 | (e & 0xFFFF_FFFF)),
+                            );
+                            keys.select_nth_unstable(s - 1);
+                            out.extend(keys[..s].iter().map(|&k| k as u32));
+                            lens[t] = s as u32;
+                        }
                     }
-                }
-                (lens, ids)
+                    (lens, out)
+                };
+                let o = lists(old);
+                let nw = lists(new);
+                (o, nw)
             })
             .collect();
-        Self::join(n, parts)
+        let (po, pn): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        (Self::join(per, po), Self::join(per, pn))
     }
 
-    /// Each node's `s` candidates of lowest priority among its forward entries `f` and reverse entries
-    /// `r`. With `mark`, the forward entries kept are marked old in the lists' flags.
-    fn select(f: &Csr, r: &Csr, s: usize, salt: u64, mark: Option<(&[u32], &mut [bool], usize)>) -> Result<Csr> {
-        let n = f.off.len() - 1;
-        let pick = |u: usize, cand: &mut Vec<(u32, u32)>, out: &mut Vec<u32>| {
-            cand.clear();
-            cand.extend(f.of(u).iter().chain(r.of(u)).map(|&j| (priority(u as u32, j, salt), j)));
-            cand.sort_unstable();
-            cand.dedup_by_key(|e| e.1);
-            let before = out.len();
-            for &(_, j) in cand.iter() {
-                if out.len() - before == s {
-                    break;
-                }
-                if !out[before..].contains(&j) {
-                    out.push(j);
-                }
-            }
-        };
-        let Some((ids, fresh, kk)) = mark else {
-            return Self::build(n, |u, out| pick(u, &mut Vec::new(), out));
-        };
+    /// Each node's `s` candidates of lowest priority among its forward entries `f` and reverse entries `r`.
+    fn select(f: &Fwd, r: &Csr, s: usize, salt: u64) -> Csr {
+        let n = f.ids.len() / f.kk;
+        Self::build(n, |u, out| pick(u, f.of(u), r.of(u), s, salt, &mut Vec::new(), out))
+    }
+
+    /// As [`Csr::select`] for the new entries of the lists, marking the forward entries kept as old.
+    fn select_new(ids: &[u32], fresh: &mut [bool], kk: usize, r: &Csr, s: usize, salt: u64) -> Csr {
+        let n = ids.len() / kk;
         // Chunks own their nodes' flags.
         let mut flags: Vec<&mut [bool]> = fresh.chunks_mut(CHUNK * kk).collect();
         let parts: Vec<(Vec<u32>, Vec<u32>)> = flags
@@ -277,9 +293,10 @@ impl Csr {
                 let (mut lens, mut out, mut cand) = (Vec::with_capacity(CHUNK), Vec::new(), Vec::new());
                 for u in ch * CHUNK..((ch + 1) * CHUNK).min(n) {
                     let before = out.len();
-                    pick(u, &mut cand, &mut out);
                     let li = &ids[u * kk..(u + 1) * kk];
                     let lf = &mut fl[(u - ch * CHUNK) * kk..(u - ch * CHUNK + 1) * kk];
+                    let fwd = li.iter().zip(lf.iter()).take_while(|(j, _)| **j != NONE).filter(|(_, f)| **f);
+                    pick(u, fwd.map(|(j, _)| *j), r.of(u), s, salt, &mut cand, &mut out);
                     for &j in &out[before..] {
                         if let Some(t) = li.iter().position(|&x| x == j) {
                             lf[t] = false;
@@ -290,7 +307,48 @@ impl Csr {
                 (lens, out)
             })
             .collect();
-        Self::join(n, parts)
+        Self::join(CHUNK, parts)
+    }
+}
+
+/// The list entries of one kind (new or old), read in place: node `u`'s are its list's ids whose flag
+/// is `new`.
+struct Fwd<'a> {
+    ids: &'a [u32],
+    fresh: &'a [bool],
+    kk: usize,
+    new: bool,
+}
+
+impl Fwd<'_> {
+    fn of(&self, u: usize) -> impl Iterator<Item = u32> + '_ {
+        let (li, lf) = (&self.ids[u * self.kk..(u + 1) * self.kk], &self.fresh[u * self.kk..(u + 1) * self.kk]);
+        li.iter().zip(lf).take_while(|(j, _)| **j != NONE).filter(|(_, f)| **f == self.new).map(|(j, _)| *j)
+    }
+}
+
+/// Node `u`'s `s` candidates of lowest priority (then lowest id) among `fwd` and `rev`, each once.
+fn pick(
+    u: usize,
+    fwd: impl Iterator<Item = u32>,
+    rev: &[u32],
+    s: usize,
+    salt: u64,
+    cand: &mut Vec<(u32, u32)>,
+    out: &mut Vec<u32>,
+) {
+    cand.clear();
+    cand.extend(fwd.chain(rev.iter().copied()).map(|j| (priority(u as u32, j, salt), j)));
+    cand.sort_unstable();
+    cand.dedup_by_key(|e| e.1);
+    let before = out.len();
+    for &(_, j) in cand.iter() {
+        if out.len() - before == s {
+            break;
+        }
+        if !out[before..].contains(&j) {
+            out.push(j);
+        }
     }
 }
 

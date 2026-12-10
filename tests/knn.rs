@@ -141,7 +141,7 @@ fn same_bytes_at_1_and_8_threads() {
 }
 
 /// S19: NN-Descent on the cell search's lists. Over several batches of local joins (more than 32,768
-/// nodes) the bytes do not depend on the thread count, and the descent lifts recall over the cell search
+/// nodes), at two pools, the bytes do not depend on the thread count, and the descent lifts recall over the cell search
 /// alone at the same probes.
 #[test]
 fn descent_same_bytes_over_batches_and_lifts_recall() {
@@ -153,6 +153,9 @@ fn descent_same_bytes_over_batches_and_lifts_recall() {
     let eight = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
     let g = eight.install(|| graph(&v, p.clone()));
     assert_eq!(one.install(|| graph(&v, p.clone())), g);
+    // A pool wider than the descent's default.
+    let wide = KnnParams { pool: 64, ..p.clone() };
+    assert_eq!(one.install(|| graph(&v, wide.clone())), eight.install(|| graph(&v, wide.clone())));
     let (ids, dist) = flat(&graph(&v, exact_params()));
     let (searched, _) = recall(&graph(&v, KnnParams { refine: 0, ..p.clone() }), &ids, &dist, K);
     let (descended, _) = recall(&g, &ids, &dist, K);

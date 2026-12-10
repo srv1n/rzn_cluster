@@ -9,7 +9,8 @@
 //! above `fit_cap`; R9 fixes the fallback order as full, int8, Matryoshka 512, sampling):
 //!
 //! 1. Neighbours supplied: no kNN step. Else fitted rows at most `exact_below`: exact. Else partitioned.
-//! 2. Peak memory = working copy + `bytes_per_row` per fitted row + scratch; at most the RAM less a reserve.
+//! 2. Peak memory = working copy + per fitted row the larger of `bytes_per_row` and, with a partitioned kNN
+//!    step, `pool_bytes` per entry of its neighbour pool + scratch; at most the RAM less a reserve.
 //! 3. No reduction if rule 2 and the time budget both hold at full dimension.
 //! 4. Otherwise the first reduction, in the order of ruling R9, that satisfies them: the int8 working copy
 //!    at full dimension (when [`PlanLimits::int8`] is on), then the largest Matryoshka size of
@@ -219,6 +220,15 @@ pub struct PlanLimits {
     /// (S14 on the M1 Pro, counting allocator: 579 bytes per row between 100k and 1M by 768, whose whole
     /// working peak was 624 bytes per row with scratch; rounded up to 600).
     pub bytes_per_row: u64,
+    /// Rule 2: neighbours kept per row while a partitioned kNN graph is built ([`crate::KnnParams::pool`];
+    /// [`crate::topic_map`] sets it from its kNN parameters). Default: `KnnParams::default().pool`.
+    pub pool: usize,
+    /// Rule 2: working memory of the partitioned kNN step per fitted row and pool entry: the lists (id,
+    /// distance and flag), NN-Descent's sampled candidate sets and its proposals (S19 on the x86 box,
+    /// counting allocator, 1M by 1,536: 20.2, 19.0, 19.3, 18.6, 20.1 and 19.7 bytes per row and entry at
+    /// pools 40, 48, 56, 64, 72 and 80; 21, the smallest whole figure above all of them). A larger pool
+    /// pays this per entry.
+    pub pool_bytes: u64,
     /// Rule 2: RAM kept free for everything else. A policy choice, not a measurement: 2 GB.
     pub reserve_bytes: u64,
     /// Rule 4: smallest Matryoshka size allowed: 512 (eval E1 on EmbeddingGemma 2, ruling R9: 512 at the
@@ -239,9 +249,10 @@ pub struct PlanLimits {
     /// (S14: 0.68 at 100k and 0.74 at 1M by 768; 0.7).
     pub kernel_efficiency: f64,
     /// Rule 8: core-seconds of the kNN step's NN-Descent per row, value and squared pool entry
-    /// ([`crate::KnnParams::pool`], the default's): S19 on the x86 box, 1.8e-10 to 2.5e-10 between 200k
-    /// by 768 and 1M by 1,536, pool 48 and 64; 2.2e-10. (S14's single refinement pass was 2.5e-7 per row
-    /// and value.)
+    /// ([`PlanLimits::pool`]): S19 on the x86 box (8 cores), kNN step less its cell search, at the default
+    /// pool 64: 1.9e-10 at 1M by 1,536 and 2.1e-10 at 200k by 768; 2.1e-10. Time grows a little slower
+    /// than the pool squared: at pool 48 it was 2.4e-10 and 2.8e-10 (estimated 12% short), at 80 1.7e-10
+    /// (estimated long). (S14's single refinement pass was 2.5e-7 per row and value.)
     pub refine_value_core_seconds: f64,
     /// Rule 8: core-seconds per row and value of one layout's fuzzy graph and start (S14: 5.2e-8 at
     /// 1M by 768, 4e-8 at 100k).
@@ -267,13 +278,15 @@ impl Default for PlanLimits {
             exact_below: 30_000,
             probes: 2,
             bytes_per_row: 600,
+            pool: crate::knn::KnnParams::default().pool,
+            pool_bytes: POOL_BYTES,
             reserve_bytes: 2_000_000_000,
             min_dim: 512,
             int8: true,
             fit_cap: 1_000_000,
             hdbscan_exact_below: 5_000,
             kernel_efficiency: 0.7,
-            refine_value_core_seconds: 2.2e-10,
+            refine_value_core_seconds: 2.1e-10,
             layout_value_core_seconds: 5e-8,
             epoch_core_seconds: 3.5e-6,
             pair_core_seconds: 4e-8,
@@ -327,6 +340,9 @@ pub struct Plan {
 
 const GB: f64 = 1e9;
 
+/// `PlanLimits::pool_bytes`'s default (S19, `docs/BENCHMARKS.md`).
+const POOL_BYTES: u64 = 21;
+
 fn gb(b: u64) -> String {
     if (b as f64) < GB { format!("{:.1} MB", b as f64 / 1e6) } else { format!("{:.1} GB", b as f64 / GB) }
 }
@@ -364,6 +380,20 @@ impl Ctx<'_> {
         c.dim < self.d || c.int8 || !self.m.input_in_ram
     }
 
+    /// True when a fit of `fit` rows builds its graph by the partitioned search and NN-Descent.
+    fn pooled(&self, fit: usize) -> bool {
+        !self.neighbors && fit > self.l.exact_below
+    }
+
+    /// Working memory per fitted row: `bytes_per_row`, or the kNN step's when that is more.
+    fn row_bytes(&self, fit: usize) -> u64 {
+        if !self.pooled(fit) {
+            return self.l.bytes_per_row;
+        }
+        let knn = self.l.pool_bytes.saturating_mul(self.l.pool as u64);
+        self.l.bytes_per_row.max(knn)
+    }
+
     /// Working copy (all rows, or the sample) plus per-row working memory plus scratch. Saturates.
     fn peak(&self, c: Cand, fit: usize) -> u64 {
         let u = |x: usize| x as u64;
@@ -388,7 +418,7 @@ impl Ctx<'_> {
                 .saturating_add(64);
             scratch = scratch.saturating_add(mul(PLACE_CHUNK as u64, row));
         }
-        copy.saturating_add(mul(self.l.bytes_per_row, fit_u)).saturating_add(scratch)
+        copy.saturating_add(mul(self.row_bytes(fit), fit_u)).saturating_add(scratch)
     }
 
     /// Estimated seconds; `None` without a kernel rate.
@@ -418,7 +448,7 @@ impl Ctx<'_> {
                 let join = 2.0 * f * probes * (f / cells) * m;
                 // NN-Descent: about 2 pool² dot products per row over its rounds, through small kernel
                 // calls on rows gathered from all over the input; per row, value and squared pool entry.
-                let pool = crate::knn::KnnParams::default().pool as f64;
+                let pool = l.pool as f64;
                 let refine = f * m * pool * pool * l.refine_value_core_seconds / cores;
                 (train + assign + join) / (rate * l.kernel_efficiency) + refine
             } else {
@@ -565,8 +595,19 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
             gb(avail),
             gb(m.ram_bytes),
             gb(l.reserve_bytes),
-            l.bytes_per_row,
-            if l.bytes_per_row == def.bytes_per_row { " (measured in S14)" } else { "" }
+            ctx.row_bytes(fit),
+            if ctx.row_bytes(fit) > l.bytes_per_row {
+                format!(
+                    " (the kNN step's: {} per entry of its pool of {}{})",
+                    l.pool_bytes,
+                    l.pool,
+                    if l.pool_bytes == def.pool_bytes { ", measured in S19" } else { "" }
+                )
+            } else if l.bytes_per_row == def.bytes_per_row {
+                " (measured in S14)".to_string()
+            } else {
+                String::new()
+            }
         ),
     ));
 

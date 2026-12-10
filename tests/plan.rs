@@ -9,9 +9,11 @@ use rzn_cluster::{
 const RESERVE: u64 = 2_000_000_000;
 const CHUNK: u64 = 32_768;
 
-/// Working memory per fitted row measured in S14 (`PlanLimits::bytes_per_row`).
-fn bpr() -> u64 {
-    PlanLimits::default().bytes_per_row
+/// Working memory per fitted row: `PlanLimits::bytes_per_row` (S14), or above `exact_below` fitted rows the
+/// partitioned kNN step's (S19: `pool_bytes` per pool entry) when that is more.
+fn bpr(fit: u64) -> u64 {
+    let l = PlanLimits::default();
+    if fit > l.exact_below as u64 { l.bytes_per_row.max(l.pool_bytes * l.pool as u64) } else { l.bytes_per_row }
 }
 
 /// Rule 2 written out independently: working copy + `bpr()` bytes per fitted row + scratch.
@@ -29,7 +31,7 @@ fn peak(n: usize, d: usize, dim: usize, fit: usize, cores: u64, in_ram: bool) ->
     if sampled {
         scratch += CHUNK * ((d + dim) * 4 + (15 + 8) * 8 + 64);
     }
-    copy + bpr() * fit + scratch
+    copy + bpr(fit) * fit + scratch
 }
 
 fn machine(ram: u64, cores: usize, in_ram: bool) -> Machine {
@@ -76,7 +78,7 @@ fn planner_table() {
     let t256 = peak(1_000_000, 768, 256, 1_000_000, 8, false);
     // Sampled fit of 2M rows at 256 values, 1 core: the largest sample that fits.
     let s_scratch = peak(2_000_000, 768, 256, 0, 1, true);
-    let per_fit = bpr() + 256 * 4;
+    let per_fit = bpr(400_000) + 256 * 4;
     let s_ram = RESERVE + s_scratch + 400_000 * per_fit + 1000;
     let s_fit = ((s_ram - RESERVE - s_scratch) / per_fit) as usize;
     let cases = vec![
@@ -152,7 +154,9 @@ fn planner_table() {
             fit: 2_000_000,
             hdbscan: HdbscanPath::Graph,
             copy: false,
-            peak: peak(2_000_000, 768, 768, 2_000_000, 8, true),
+            // No kNN step, so S14's bytes per row, not the pool's.
+            peak: peak(2_000_000, 768, 768, 2_000_000, 8, true)
+                - (bpr(2_000_000) - PlanLimits::default().bytes_per_row) * 2_000_000,
             rules: vec![1, 2, 3, 7],
         },
         Case {
@@ -375,9 +379,24 @@ fn planner_table() {
     assert_eq!((r4.value, r4.limit), (full_1m as f64, (full_1m - 1) as f64));
     assert!(r4.text.contains("truncated to 512, min_dim 256"), "{}", r4.text);
     assert!(!r4.text.contains("provisional"), "min_dim is set by E1 (ruling R9): {}", r4.text);
-    // The per-row figure is measured (S14): rule 2's note says so at the default and not otherwise.
+    // The per-row figure is measured: at 1M the kNN step's pool sets it (S19), and rule 2's note says so;
+    // below `exact_below` it is S14's.
     let r2 = &p.notes.iter().find(|n| n.rule == 2).unwrap().text;
-    assert!(r2.contains("measured in S14") && !r2.contains("provisional"), "{r2}");
+    assert!(
+        r2.contains("the kNN step's")
+            && r2.contains("pool of")
+            && r2.contains("measured in S19")
+            && !r2.contains("provisional"),
+        "{r2}"
+    );
+    let small = plan(20_000, 768, &machine(big, 8, true), &Budget::default(), &hints(&mm));
+    let r2 = &small.notes.iter().find(|n| n.rule == 2).unwrap().text;
+    assert!(r2.contains("measured in S14"), "{r2}");
+    // A larger pool pays its memory.
+    let wide = Hints { limits: PlanLimits { pool: 2 * PlanLimits::default().pool, ..trunc_limits() }, ..hints(&mm) };
+    let p2 = plan(1_000_000, 768, &machine(big, 8, true), &Budget::default(), &wide);
+    let p1 = plan(1_000_000, 768, &machine(big, 8, true), &Budget::default(), &hints(&mm));
+    assert!(p2.peak_bytes > p1.peak_bytes, "{} {}", p2.peak_bytes, p1.peak_bytes);
     let h = Hints { limits: PlanLimits { bytes_per_row: 800, ..trunc_limits() }, ..hints(&mm) };
     let p = plan(1_000_000, 768, &machine(big, 8, true), &Budget::default(), &h);
     assert!(!p.notes.iter().find(|n| n.rule == 2).unwrap().text.contains("S14"));
