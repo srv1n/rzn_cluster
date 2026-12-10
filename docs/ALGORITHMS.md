@@ -552,3 +552,32 @@ parameter at `usize::MAX` in `knn_graph` (`k + 1`), `hdbscan` (`graph_neighbors 
 (`probes + 1`) and `staleness` (`fit_rows + placed`): saturating arithmetic. Shared files: `Degenerate::TooFewRows`
 (`guard.rs`), `TopicTree: Default` (`tree.rs`), `LayoutParams::validate` and `place::merged_report` made
 crate-visible.
+
+## S14: the partitioned kNN search, organised by the cell searched (`src/knn/join.rs`)
+
+The S14 parity run found the partitioned kNN step 2 times slower than `pynndescent` at 100k by 768
+(`docs/PERFORMANCE.md`, S14). A profile of the step showed a third of its time gathering rows, a third in the
+per-search distance recomputation, and the kernel running small, masked blocks. The search was organised by
+home cell: each home cell gathered, for every cell any of its rows probed, that whole cell again, and joined
+it with the few of its rows that probed it (tens of rows against hundreds), then recomputed the found
+distances after every such join. Same algorithm (spec 2.4 with S3's per-row probe lists), now organised by
+the cell searched:
+
+- Each row's `probes` nearest other cells are found first (one kernel pass of the rows against the
+  centroids), then inverted: per cell, the rows that probe it, ascending.
+- Each cell is gathered once and joined in one pass with every row that searches it (its own rows and the
+  rows probing it), in blocks of 1,024 rows; a row's list from each cell is merged into its list by
+  (distance, id). That order is total, so the merged lists do not depend on the order cells finish in.
+  Cells run in parallel in batches of at most 2^18 (row, cell) pairs, which bounds the results held
+  before the merge.
+- Lists are ranked by the kernel's distances throughout; each final list's distances are recomputed once
+  from the row differences (`polish`, eight-lane sums, the same formula as the refinement pass) and
+  re-sorted. Before, they were recomputed after every join, with a sequential sum.
+- The refinement pass visits rows cell by cell (rows that share neighbours one after another, so their
+  rows are read close together in time) and puts the lists back in node order; each row still reads only
+  the previous lists, so the result is unchanged by the order.
+
+Sampled recall on the S14 set at 100k is 0.9902 before and after (0.9994 at 1M after), and every
+bar of `cargo test --release` passes; the bytes still do not depend on the thread count (`tests/audit.rs`).
+Scratch per thread: one gathered cell (at most four times the mean cell size), one gathered block of
+1,024 rows and one output block, as spec 5.3 assumed.
