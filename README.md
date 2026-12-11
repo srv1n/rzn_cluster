@@ -135,16 +135,95 @@ More in `examples/`: `quickstart`, `topic_map` (files in, TSV out), `place`, `se
 
 ## Measured
 
-On an 8-core x86 server with 16 GB of RAM (Hetzner cx43):
+Whole `topic_map` runs, 2-D map included.
 
-| Data | Rows | Numbers per row | Time | Groups |
+| Machine | Data | Rows x numbers per row | Time | Groups |
 |---|---|---|---|---|
-| DBpedia, OpenAI text-embedding-3-large | 1,000,000 | 1,536 | about 6 min | 997 |
-| arXiv abstracts, InstructorXL | 2,254,000 | 768 | about 17 min | 1,822 |
+| x86 server, 8 cores, 16 GB (Hetzner cx43) | DBpedia, OpenAI text-embedding-3-large | 1,000,000 x 1,536 | about 6 min | 997 |
+| x86 server, same | arXiv abstracts, InstructorXL | 2,254,000 x 768 | about 17 min | 1,822 |
+| MacBook Pro, M1 Pro, 32 GB | synthetic topics | 1,000,000 x 768 | 4.0 min | |
+| MacBook Pro, same | synthetic topics | 5,000,000 x 256 | 30 min, 8.3 GB peak memory | 1,919 |
 
-On 200,000 arXiv papers it took 34 s, where umap-learn with hdbscan or fast_hdbscan took 52 to 160 s. Agreement with
-the authors' subject labels is about the same by one score (NMI) and lower than one Python setup by another (ARI).
-Details, and where it falls short, are in `docs/BENCHMARKS.md` and `docs/PERFORMANCE.md`.
+The Mac runs shared the machine with other work, so treat them as upper bounds.
+
+### Against Python
+
+200,000 arXiv papers (InstructorXL, 768 numbers), x86 server. Python is pynndescent, then umap-learn to 5-D, then
+hdbscan or fast_hdbscan. "Match" compares the groups with the subject each paper's authors chose (ARI / NMI, higher
+is better; rows in a group only).
+
+| | kNN | 5-D layout | Grouping | Total | Groups | Noise | Match |
+|---|---|---|---|---|---|---|---|
+| rzn_cluster (2-D map included) | 10.4 s | 12.0 s | 2.2 s | **34.3 s** | 309 | 56% | 0.257 / 0.611 |
+| umap-learn + fast_hdbscan | 4.6 s | 46.3 s | 1.0 s | 51.8 s | 255 | 53% | **0.388** / 0.620 |
+| umap-learn + hdbscan | 4.6 s | 46.3 s | 8.4 s | 59.2 s | 285 | 56% | 0.261 / 0.611 |
+| umap-learn seeded + fast_hdbscan | 6.0 s | 152.6 s | 1.0 s | 159.6 s | 262 | 52% | 0.385 / 0.615 |
+| umap-learn seeded + hdbscan | 6.0 s | 152.6 s | 7.9 s | 166.5 s | 243 | 45% | 0.305 / 0.612 |
+
+Python used 2.0 GB of memory, this library 0.76 GB. umap-learn only gives repeatable results when seeded, and then it
+runs on one thread. Where we are behind: pynndescent finds neighbours 1.2 to 1.9 times faster at the same accuracy,
+and fast_hdbscan's groups match the labels better by ARI.
+
+On 1M x 768 on the M1 Pro, the whole Python pipeline (seeded) ran for more than 95 minutes before it was stopped;
+this library took 4 minutes. HDBSCAN alone on a 1M DBpedia layout (server): about 3 times faster than hdbscan, and
+1.7 times slower than fast_hdbscan.
+
+Details, and the rest of the gaps, are in `docs/BENCHMARKS.md` and `docs/PERFORMANCE.md`.
+
+## Smaller vectors: int8, 1-bit codes, Matryoshka cuts
+
+Three ways to spend less memory or time per row. The planner uses them when the data doesn't fit, or you can call
+[`quantise`] and [`reduce`] yourself.
+
+```text
+  1,536 numbers, 4 bytes each   ##################################################  6,144 bytes
+  int8: 1 byte each             ############                                        1,536 bytes
+  Matryoshka cut to 512         #################                                   2,048 bytes
+  1-bit code (search only)      #                                                     196 bytes
+```
+
+Measured on DBpedia 1M (OpenAI text-embedding-3-large, 1,536 numbers). To judge the loss, each setup is compared
+with a run on the full vectors, against how much two full runs with different seeds already differ (the "seed
+floor").
+
+| Setup | Neighbours found, of 100 | kNN time | Groups vs the full run | Verdict |
+|---|---|---|---|---|
+| Full vectors | 95 | 126 s | (reference; a reseed agrees 0.60) | |
+| int8 copy | same as full | | agrees as much as a reseed | **no measurable loss** |
+| 1-bit codes, checked on the full vectors (`Draft`) | 89 | 45 s | 0.66, above the seed floor | **best trade** |
+| Matryoshka 768, 1-bit codes | 76 | 33 s | 0.56, below | loses topics |
+| Matryoshka 512 | 77 | 64 s | 0.55, just below | at the edge |
+| Matryoshka 512, 1-bit codes | 67 | 32 s | 0.51, below | loses topics |
+| Matryoshka 256 | | | 0.44, well below | loses topics |
+
+For topics: keep the full vector and let the 1-bit codes save the time; use int8 to save memory. Cut a Matryoshka
+vector only when memory leaves no choice, and not below 512. The same pattern (int8 fine, 512 at the edge, 256 too far) held on EmbeddingGemma.
+
+## What we learned along the way
+
+- **Two runs never agree fully.** Changing only the seed moves the line between "group" and "noise" for many rows.
+  On 1M DBpedia rows, two seeds agree 0.90 to 0.96 on rows both runs grouped, but only about 0.6 over all rows. Judge any
+  change against that floor, not against 1.0.
+- **Noise is a feature.** 25 to 55% of rows land in no group on real text. They are usually one-offs that nothing
+  else is about.
+- **HDBSCAN can collapse.** On some data it keeps almost everything as one giant group, because by its own score
+  that group is worth more than all the splits inside it. Python's `hdbscan` does the same on the same layout. Two
+  fixes in the defaults: the 5-D layout always gets 200 rounds (at 80 it collapsed in all four arXiv runs), and no
+  group may hold more than half the grouped rows (`max_cluster_share`).
+- **Cutting dimensions costs more than coarse numbers.** 1 bit per number over all 1,536 keeps more neighbours than
+  full precision over the first 512.
+- **The step that finds neighbours is the slow one to get right.** On synthetic data it found 99.9% of true
+  neighbours; on real embeddings the first version found 93%. Real data is lumpier, and the fix (checking friends of
+  friends, NN-Descent) is what the presets now tune.
+
+## Under the hood
+
+All the maths is plain Rust: matrix products go through the `matrixmultiply` crate, and the int8 distance has its own
+AVX2 kernel on x86. It does not use Apple's Accelerate or any other BLAS. We tested whether Accelerate would be worth
+it: it does matrix products about 2 to 3 times faster on an M1, but those are only about a quarter of a 1M run (the rest
+is waiting on memory), so the whole run would drop from about 238 s to about 200 s. Not enough to give up "nothing to
+install". k-means is the one step where it shows: about 3.5 times slower than scikit-learn on Accelerate at 100k rows,
+and on par with it on x86.
 
 ## More
 
@@ -159,6 +238,8 @@ Details, and where it falls short, are in `docs/BENCHMARKS.md` and `docs/PERFORM
 [`topic_tree`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.topic_tree.html
 [`segment`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.segment.html
 [`place`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.place.html
+[`quantise`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.quantise.html
+[`reduce`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.reduce.html
 [`staleness`]: https://docs.rs/rzn_cluster/latest/rzn_cluster/fn.staleness.html
 
 ## License
