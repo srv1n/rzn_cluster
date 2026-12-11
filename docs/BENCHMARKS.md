@@ -709,20 +709,26 @@ At 5,000 rows every seed keeps one cluster of 12.4% of the rows (seed agreement 
 or 10% cap breaks it up: 6 to 10 more points of noise and less agreement between seeds (0.935, 0.883), for a
 small NMI gain. At 20,000 rows 5% again removes a cluster that only one seed keeps (6.7%).
 
-### The default: 20% (`TopicMapParams::max_cluster_share`, every preset)
+### The default: 50% (`TopicMapParams::max_cluster_share`, every preset)
 
 Judged by ruling R22 (agreement with human labels, stability across seeds, no giant cluster, before time):
 
 - every candidate share ends the collapse; epsilon does not, and is a distance that does not transfer;
 - 20% changed no run of DBpedia, the parenting set or the arXiv samples, and changed arXiv 200k only where it
-  had collapsed, so it leaves every healthy run unchanged;
+  had collapsed; the largest cluster in any healthy run was 12.4% (5k) and 7% (200k), so any cap from 20% to 50%
+  leaves those runs as they are;
+- **20% was the first choice, and failed on small inputs with few topics.** The README example (three equal groups
+  of 30 rows) gave no cluster at all at 20%: each group is a third of the rows and has nothing inside it to split
+  into. The `topic_map` doc example (3 groups became 6) and the int8 `topic_map` test (13 clusters against 9) broke
+  too: groups above a fifth of the rows were cut into pieces. A cap
+  should only stop one cluster from taking most of the rows, so the default is half: it ends the arXiv collapse
+  (the collapsed cluster held 99.9%), and a topic map whose real structure is one subject above half the rows is
+  the case the guard exists for;
 - 5% would be better on arXiv 200k (no seed-dependent 7% cluster, seed agreement 0.93 to 0.96 on clustered
   rows) and neutral on DBpedia and the parenting set, but it broke up a cluster that is stable at 5,000 rows,
   where it added 10 points of noise and lost agreement between seeds; 10% did the same, less. A cap that adapts to
   n (5% from about 100,000 rows) would take both gains, but one corpus is not enough to fix it; it is left to the
-  owner;
-- 20% is also the share where a cluster stops being a topic on every set here: the largest healthy cluster seen
-  was 12.4% (5k) and 7% (200k).
+  owner.
 
 Commands: `public graph <data> <out> --layout5 --quality <q> --seed <s> [--space-epochs <e>]`, then
 `public select <out>/layout5.f32 <out> off,s0.05,s0.1,s0.2,...` and `score.py labels`; end to end, `public map

@@ -344,7 +344,7 @@ the 7% cluster with both seeds. `Draft`'s clustering space therefore runs `Stand
 time only in the kNN step and the 2-D map. The partial flip still happened once at 200 (seed 3 above); how often
 it reaches the 200-epoch runs of every preset is counted in `docs/BENCHMARKS.md` (S20). DBpedia 1M did not
 collapse at any epoch count measured (80, 125, 200). Neither HDBSCAN implementation has a bug here. S21 (ruling
-R21) added that guard: `topic_map` caps clusters at 20% of the rows (`max_cluster_size`, part 7), which ends the
+R21) added that guard: `topic_map` caps clusters at 50% of the rows (`max_cluster_size`, part 7), which ends the
 collapse at every seed and epoch count tried (80 to 200) and keeps the 7% cluster where a seed finds it
 (`docs/BENCHMARKS.md`, S21). The 200 epochs stay: with the guard, 80 to 125 epochs no longer collapse, but the
 clusters agree less between seeds (0.68 to 0.71 on rows clustered in both, against 0.93 at 200). `tests/presets.rs` runs a 12,000-row synthetic
@@ -582,10 +582,10 @@ the result no longer equals HDBSCAN on the uncollapsed rows; callers who need th
 exact_below: 5,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
 core_weights: OwnOnce, max_cluster_size: None, cluster_selection_epsilon: 0, cluster_selection_epsilon_max:
 infinite, allow_single_cluster: false, alpha: 1 }` (the selection options at the library's defaults). `topic_map` sets
-`max_cluster_size` to `TopicMapParams::max_cluster_share` of the clustered rows, 20% in every preset (S21, ruling
+`max_cluster_size` to `TopicMapParams::max_cluster_share` of the clustered rows, 50% in every preset (S21, ruling
 R21): the guard against excess of mass keeping one cluster for nearly all rows (R19a). Measured in
 `docs/BENCHMARKS.md`, S21: every share from 5 to 50% ends arXiv 200k's collapse at every seed and epoch count
-tried, and 20% changed no other run (DBpedia 1M, the parenting set, arXiv samples of 20k and 5k); 5% and 10%
+tried, and 20% changed no other run (DBpedia 1M, the parenting set, arXiv samples of 20k and 5k); 20% removed every cluster of the README's three equal groups of 30 rows; 5% and 10%
 broke up a cluster that every seed keeps at 5,000 rows. `cluster_selection_epsilon` cannot be the guard: it
 only merges clusters upward, so a collapsed run stays collapsed. Unset sizes follow ruling R12 (`HdbscanParams::resolve`): `min_cluster_size` is
 `round(n / 3,000)` clamped to 10..=100, n the clustered rows with duplicates counted (10 up to 31,499 rows, 54

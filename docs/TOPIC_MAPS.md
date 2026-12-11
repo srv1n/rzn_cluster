@@ -97,7 +97,7 @@ them, so watch for rows whose neighbours are at distance 0 after rounding.
   500 clusters there) and 100 from about 300,000. Set it to choose: 10 gives fine topics (BERTopic's default); 25
   gives fewer, more reproducible ones with the least noise; larger values give broad topics.
 - **Excess of mass (default) over leaf.** Leaf gives 25 to 30% more clusters but leaves half the rows as noise.
-- **No cluster takes more than a fifth of the rows** (`TopicMapParams::max_cluster_share`, 0.2 in every preset;
+- **No cluster takes more than half of the rows** (`TopicMapParams::max_cluster_share`, 0.5 in every preset;
   ruling R21). Excess of mass can keep one huge cluster when its own stability beats the best split inside it: on
   200,000 arXiv abstracts some seeds and epoch counts gave 2 clusters for all rows. The cap replaces such a cluster by
   the best clusters inside it (about 240 to 300 topics there). It changed nothing on DBpedia 1M, on the 163k parenting

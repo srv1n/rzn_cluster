@@ -543,12 +543,14 @@ fn fit(fv: &Vectors, input_dim: usize, plan: &Plan, p: &TopicMapParams, c: &Cont
     Ok(Fit { model, map, clustering, tree, representatives: reps })
 }
 
-/// Default [`TopicMapParams::max_cluster_share`] in every preset (ruling R21): no cluster above a fifth of the
-/// rows. On arXiv 200k it ends the collapse to 2 clusters (R19a) at every seed and epoch count tried; shares from
-/// 10% to 50% gave the same clusters there, and no run of DBpedia 1M, the 163k parenting questions or arXiv
-/// samples of 20k and 5k changed. 5% also split a 7% cluster that some arXiv seeds keep, but at 5k rows it broke
-/// up a 12% cluster every seed keeps (noise 38 to 49%); 10% did that too (`docs/BENCHMARKS.md`, S21).
-pub(crate) const MAX_CLUSTER_SHARE: Option<f64> = Some(0.2);
+/// Default [`TopicMapParams::max_cluster_share`] in every preset (ruling R21): no cluster above half of the
+/// rows. On arXiv 200k every share from 5% to 50% ends the collapse to 2 clusters (R19a) at every seed and epoch
+/// count tried, and 20% (the largest share measured on every set) changed no run of DBpedia 1M, the 163k parenting
+/// questions or arXiv samples of 20k and 5k; the largest cluster in any healthy run was 12.4% (`docs/BENCHMARKS.md`,
+/// S21). Half, not less, because a small share also forbids real
+/// topics on small inputs with few of them: at 20%, three equal groups of 30 rows each (the README example)
+/// gave no cluster at all, since each is a third of the rows and has nothing inside it to split into.
+pub(crate) const MAX_CLUSTER_SHARE: Option<f64> = Some(0.5);
 
 /// HDBSCAN on the clustering space: the one call of [`hdbscan`] in the pipeline.
 fn cluster(
