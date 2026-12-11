@@ -15,7 +15,7 @@ const K: usize = 15;
 fn presets_fill_their_settings() {
     assert_eq!(Quality::default(), Quality::Draft);
     let expect = [
-        (Quality::Draft, KnnCodes::Bits, 16, 32, 0, 2.0, 80, 125),
+        (Quality::Draft, KnnCodes::Bits, 16, 32, 0, 2.0, 80, 200),
         (Quality::Standard, KnnCodes::Bits, 24, 50, 0, 2.0, 200, 200),
         (Quality::Thorough, KnnCodes::Int8, 80, 80, 32, 2.0, 200, 200),
     ];

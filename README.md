@@ -49,8 +49,21 @@ neighbours. This is the **nearest-neighbour graph** (kNN graph).
 Checking every pair is too slow for a million texts: that is half a trillion distances. So the library first sorts the
 texts into rough buckets and compares each text only with the nearest buckets. That gives each text a first guess at
 its neighbours. Then it improves the guesses the way people find friends: your friends' friends are likely to be your
-friends too. A few rounds of checking friends of friends (the method is called NN-Descent) finds about 98 to 99 out of
-every 100 true neighbours on real data, in a small part of the time.
+friends too. A few rounds of checking friends of friends (the method is called NN-Descent) improves the guesses.
+
+To go faster on long embeddings, the search can compare short codes instead of the numbers themselves. Each text's
+numbers are turned at random (the turn keeps distances), and each turned number is reduced to one bit: above zero or
+not. 1,536 numbers become 192 bytes, and two texts are compared by counting the bits where they differ. The guesses
+found this way are then checked again on the full numbers. Three presets choose how far the search goes:
+
+| Preset | Neighbours found, of every 100 true ones (DBpedia, 1,536 numbers per text) | Compares |
+|---|---|---|
+| `Draft` (the default) | about 89 | 1-bit codes |
+| `Standard` | about 95 | 1-bit codes |
+| `Thorough` | about 99 | 1 byte per number |
+
+Below 1,024 numbers per text the bits rank neighbours too coarsely, so `Draft` and `Standard` compare the numbers
+themselves there (about 89 and 95 of 100 on arXiv, 768 numbers per text).
 
 ### Step 2: draw the map
 
@@ -60,7 +73,9 @@ apart, a few hundred times over, until the picture settles. Texts that held hand
 the page.
 
 The library makes two of these. One is flat (2 directions), for people to look at. The other has 5 directions and is
-used only to find groups, because squashing everything into 2 loses detail.
+used only to find groups, because squashing everything into 2 loses detail. On large data the flat map gets 80 rounds
+of nudging in `Draft` and 200 in the other presets. The 5-direction one always gets 200: with fewer, one test set
+sometimes came out as just 2 groups.
 
 ### Step 3: find the piles
 
@@ -168,6 +183,16 @@ These were measured on an 8-core x86 server (Hetzner cx43, 16 GB of RAM). Full t
 
 The library itself uses about 630 bytes of memory per text on top of the input.
 
+Those runs used the settings from before the presets. The presets were timed later on another server of the same
+type that ran about 1.5 times slower. On that server, the 1,000,000 DBpedia texts took:
+
+| Preset | Whole pipeline | Groups found |
+|---|---|---|
+| Earlier settings | 10.0 minutes | 997 |
+| `Draft` (the default) | 4.8 minutes | 1,049 |
+| `Standard` | 6.6 minutes | 1,008 |
+| `Thorough` | 8.3 minutes | 1,018 |
+
 On the arXiv set, each paper also has subject labels chosen by its authors, so the piles can be checked against them.
 On a 200,000-paper sample, the usual Python tools (umap-learn with hdbscan or fast_hdbscan) took 52 to 160 seconds.
 This library took 34 seconds, and that includes drawing the 2-D map. By one common score (NMI), its piles match the
@@ -203,6 +228,10 @@ assert!(xy.is_some());
 - `representatives`: typical rows per group;
 - `model`: what `place` needs later;
 - `report`: the input report and the plan.
+
+`TopicMapParams::default()` is the `Draft` preset. `TopicMapParams::preset(Quality::Standard)` or
+`Quality::Thorough` spend more time for neighbours closer to exact and longer layouts; any field can still be
+changed afterwards. `skip_map: true` skips drawing the 2-D map when only the groups are needed.
 
 Each step is also its own function, for when you want to swap one out or reuse a part:
 

@@ -36,10 +36,10 @@ impl Default for ClusterSpace {
 }
 
 impl ClusterSpace {
-    /// A 5-D layout with `min_dist` 0 and, above 10,000 rows, 125 epochs in `Draft` and 200 otherwise
-    /// (ruling R19a): `Draft`'s 80 epochs are for the 2-D map only. At 80 epochs the clustering space of
-    /// 200,000 arXiv rows collapsed to 2 clusters with no noise, with any seed or kNN setting; 100 was the
-    /// fewest measured that did not, and 125 adds a quarter for data not measured (S20,
+    /// A 5-D layout with `min_dist` 0 and, above 10,000 rows, 200 epochs in every preset (ruling R19a):
+    /// `Draft`'s 80 epochs are for the 2-D map only. At 80 epochs the clustering space of 200,000 arXiv rows
+    /// collapsed to 2 clusters with no noise, at 125 it still did with one seed in three, and at 150 one
+    /// cluster held a large share of the rows; the cause is a flip in excess-of-mass selection (S20,
     /// `docs/ALGORITHMS.md`).
     pub fn preset(q: Quality) -> ClusterSpace {
         ClusterSpace::Layout(LayoutParams {
@@ -51,9 +51,9 @@ impl ClusterSpace {
     }
 }
 
-/// The clustering space's layout epochs above 10,000 rows in a preset (ruling R19a).
-pub(crate) fn space_epochs(q: Quality) -> usize {
-    if q == Quality::Draft { 125 } else { 200 }
+/// The clustering space's layout epochs above 10,000 rows in a preset (ruling R19a): 200 in each.
+pub(crate) fn space_epochs(_q: Quality) -> usize {
+    200
 }
 
 /// Parameters of [`topic_map`].

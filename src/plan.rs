@@ -244,7 +244,7 @@ pub struct PlanLimits {
     /// [`crate::topic_map`] from the map's). 80 in `Draft`, 200 otherwise.
     pub large_epochs: usize,
     /// Rule 8: the clustering space's layout epochs above 10,000 rows (set by [`crate::topic_map`] from
-    /// [`crate::ClusterSpace::Layout`]'s; 0 when HDBSCAN runs on the map). 125 in `Draft`, 200 otherwise.
+    /// [`crate::ClusterSpace::Layout`]'s; 0 when HDBSCAN runs on the map). 200 in every preset.
     pub space_epochs: usize,
     /// Rule 8: layouts run: 2 (the map and the clustering space), 1 when the map is skipped
     /// ([`crate::TopicMapParams::skip_map`]; set by [`crate::topic_map`]).

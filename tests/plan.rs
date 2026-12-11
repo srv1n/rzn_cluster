@@ -379,9 +379,13 @@ fn planner_table() {
     assert_eq!((r4.value, r4.limit), (full_1m as f64, (full_1m - 1) as f64));
     assert!(r4.text.contains("truncated to 512, min_dim 256"), "{}", r4.text);
     assert!(!r4.text.contains("provisional"), "min_dim is set by E1 (ruling R9): {}", r4.text);
-    // The per-row figure is measured: at 1M the kNN step's pool sets it (S19), and rule 2's note says so;
-    // below `exact_below` it is S14's.
+    // The per-row figure is measured: at 1M a pool large enough sets it (S19), and rule 2's note says so;
+    // below `exact_below`, and with `Draft`'s pool of 16 on short rows (336 bytes), it is S14's 600.
     let r2 = &p.notes.iter().find(|n| n.rule == 2).unwrap().text;
+    assert!(r2.contains("measured in S14"), "{r2}");
+    let pooled = Hints { limits: PlanLimits { pool: 32, ..trunc_limits() }, ..hints(&mm) };
+    let p32 = plan(1_000_000, 768, &machine(RESERVE + full_1m - 1, 8, false), &Budget::default(), &pooled);
+    let r2 = &p32.notes.iter().find(|n| n.rule == 2).unwrap().text;
     assert!(
         r2.contains("the kNN step's")
             && r2.contains("pool of")
