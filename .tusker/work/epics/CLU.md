@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-10T11:32:29Z"
-updated_at: "2026-12-10T23:30:16Z"
-state_rev: "sha256:84fa4e94330785beb63dd0bac0388c01c3755f16fa52cab2787613a1bcea8e94"
+updated_at: "2026-12-11T05:33:23Z"
+state_rev: "sha256:d924886442b12ce6187ac612361b778ad26c27e3285fe6ffcc69bbe1131edc40"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -50,7 +50,7 @@ TBD.
 
 | Task | Status | Next owner | Next action |
 |---|---|---|---|
-| _None._ |  |  |  |
+| [[CLU-T-0020]] | ready | agent | Implement the contract, commit, then run tusker done. |
 
 ## Recently completed
 
@@ -76,3 +76,4 @@ TBD.
 | [[CLU-T-0016]] |  | 2026-12-10T19:23:46Z |
 | [[CLU-T-0017]] |  | 2026-12-10T19:23:46Z |
 | [[CLU-T-0018]] |  | 2026-12-10T23:30:16Z |
+| [[CLU-T-0019]] |  | 2026-12-11T05:33:23Z |
