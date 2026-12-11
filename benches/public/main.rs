@@ -24,9 +24,9 @@
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rzn_cluster::{
-    Control, HdbscanParams, KeywordParams, KnnGraph, KnnMethod, KnnParams, Label, Labels, LayoutParams, Machine,
-    Metric, Plan, PlanLimits, Progress, Reduction, Stage, TermDocs, TopicMapParams, Vectors, compare, hdbscan,
-    centroids, keywords, knn_graph, layout, plan, reduce, topic_map, topic_tree,
+    Control, HdbscanParams, KeywordParams, KnnCodes, KnnGraph, KnnMethod, KnnParams, Label, Labels, LayoutParams,
+    Machine, Metric, Plan, PlanLimits, Progress, Quality, Reduction, Stage, TermDocs, TopicMapParams, Vectors,
+    centroids, compare, hdbscan, keywords, knn_graph, layout, plan, reduce, topic_map, topic_tree,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
@@ -177,6 +177,14 @@ struct Opts {
     probes: Option<usize>,
     refine: Option<usize>,
     pool: Option<usize>,
+    bits_pool: Option<usize>,
+    quality: Quality,
+    codes: Option<KnnCodes>,
+    rerank: Option<usize>,
+    skip_map: bool,
+    cell_factor: Option<f32>,
+    bits_min_dim: Option<usize>,
+    code_dims: Option<usize>,
 }
 
 fn opts(a: &[String]) -> Opts {
@@ -192,6 +200,41 @@ fn opts(a: &[String]) -> Opts {
         probes: get("--probes").map(|s| s.parse().unwrap()),
         refine: get("--refine").map(|s| s.parse().unwrap()),
         pool: get("--pool").map(|s| s.parse().unwrap()),
+        bits_pool: get("--bits-pool").map(|s| s.parse().unwrap()),
+        quality: match get("--quality").as_deref() {
+            None | Some("draft") => Quality::Draft,
+            Some("standard") => Quality::Standard,
+            Some("thorough") => Quality::Thorough,
+            Some(q) => panic!("--quality {q}: draft, standard or thorough"),
+        },
+        codes: get("--codes").map(|c| match c.as_str() {
+            "full" => KnnCodes::Full,
+            "bits" => KnnCodes::Bits,
+            "int8" => KnnCodes::Int8,
+            _ => panic!("--codes {c}: full, bits or int8"),
+        }),
+        rerank: get("--rerank").map(|s| s.parse().unwrap()),
+        skip_map: a.iter().any(|x| x == "--skip-map"),
+        cell_factor: get("--cell-factor").map(|s| s.parse().unwrap()),
+        bits_min_dim: get("--bits-min-dim").map(|s| s.parse().unwrap()),
+        code_dims: get("--code-dims").map(|s| s.parse().unwrap()),
+    }
+}
+
+/// The preset's kNN parameters with the options' overrides.
+fn knn_params(o: &Opts) -> KnnParams {
+    let q = KnnParams::preset(o.quality);
+    KnnParams {
+        probes: o.probes.unwrap_or(q.probes),
+        refine: o.refine.unwrap_or(q.refine),
+        pool: o.pool.unwrap_or(q.pool),
+        bits_pool: o.bits_pool.or(o.pool).unwrap_or(q.bits_pool),
+        codes: o.codes.unwrap_or(q.codes),
+        rerank: o.rerank.unwrap_or(q.rerank),
+        cell_factor: o.cell_factor.unwrap_or(q.cell_factor),
+        bits_min_dim: o.bits_min_dim.unwrap_or(q.bits_min_dim),
+        code_dims: o.code_dims.unwrap_or(q.code_dims),
+        ..q
     }
 }
 
@@ -236,7 +279,17 @@ fn machine() -> Machine {
 /// The planner's choice for `n` by `d` on this machine (Matryoshka sizes 512 and 256 offered), with the
 /// reduction forced when `--reduce` asks for one.
 fn the_plan(n: usize, d: usize, m: &Machine, o: &Opts) -> Plan {
-    let mut limits = PlanLimits::default();
+    let kp = knn_params(o);
+    let mut limits = PlanLimits {
+        pool: kp.pool,
+        bits_pool: kp.bits_pool,
+        codes: kp.codes,
+        rerank: kp.rerank,
+        bits_min_dim: kp.bits_min_dim,
+        code_dims: kp.code_dims,
+        layouts: if o.skip_map { 1 } else { 2 },
+        ..PlanLimits::preset(o.quality)
+    };
     if let Some(cap) = o.fit_cap {
         limits.fit_cap = cap;
     }
@@ -316,12 +369,25 @@ fn map(path: &str, out: &str, o: &Opts) {
         rep.duplicate_of.len()
     );
     let m = machine();
-    println!("machine: {:.1} GB RAM, {} cores, kernel {:.0} GFLOP/s (calibrate)", gb(m.ram_bytes as usize), m.cores, m.kernel_gflops);
+    println!(
+        "machine: {:.1} GB RAM, {} cores, kernel {:.0} GFLOP/s (calibrate)",
+        gb(m.ram_bytes as usize),
+        m.cores,
+        m.kernel_gflops
+    );
     let pl = the_plan(n, d, &m, o);
     let hp = hdbscan_params(o);
     let (mcs, ms) = resolved(&hp, v.kept().len());
     println!("hdbscan: min_cluster_size {mcs}, min_samples {ms}; seed {}", o.seed);
-    let p = TopicMapParams { plan: Some(pl), machine: Some(m), hdbscan: hp.clone(), ..Default::default() };
+    println!("quality {:?}, skip_map {}", o.quality, o.skip_map);
+    let p = TopicMapParams {
+        plan: Some(pl),
+        machine: Some(m),
+        hdbscan: hp.clone(),
+        knn: knn_params(o),
+        skip_map: o.skip_map,
+        ..TopicMapParams::preset(o.quality)
+    };
     let tl = Timeline { t0: Instant::now(), segs: Mutex::new(Vec::new()) };
     let cb = |pr: Progress| tl.on(pr);
     let c = Control { seed: o.seed, cancel: None, progress: Some(&cb) };
@@ -336,14 +402,24 @@ fn map(path: &str, out: &str, o: &Opts) {
     for note in &plan.notes {
         println!("plan {note}");
     }
-    println!("plan followed: reduction {:?}, knn {:?}, probes {}, fit_rows {}, hdbscan {:?}", plan.reduction, plan.knn, plan.probes, plan.fit_rows, plan.hdbscan);
+    println!(
+        "plan followed: reduction {:?}, knn {:?}, probes {}, fit_rows {}, hdbscan {:?}",
+        plan.reduction, plan.knn, plan.probes, plan.fit_rows, plan.hdbscan
+    );
     println!("{:<14} {:>9} {:>9} {:>9} {:>12}", "stage", "start s", "span s", "active s", "heap peak GB");
     let mut whole_peak = guard_peak;
     let mut js = String::new();
     for (i, s) in segs.iter().enumerate() {
         let end = segs.get(i + 1).map_or(total, |x| x.start);
         whole_peak = whole_peak.max(s.peak);
-        println!("{:<14} {:>9.2} {:>9.2} {:>9.2} {:>12.3}", format!("{:?}", s.stage), s.start, end - s.start, s.last - s.start, gb(s.peak));
+        println!(
+            "{:<14} {:>9.2} {:>9.2} {:>9.2} {:>12.3}",
+            format!("{:?}", s.stage),
+            s.start,
+            end - s.start,
+            s.last - s.start,
+            gb(s.peak)
+        );
         write!(
             js,
             "{}{{\"stage\":\"{:?}\",\"start\":{:.3},\"span\":{:.3},\"peak_gb\":{:.4}}}",
@@ -359,7 +435,10 @@ fn map(path: &str, out: &str, o: &Opts) {
     let (k, noise) = (labels.n_clusters(), labels.noise().len());
     let working = whole_peak.saturating_sub(input);
     let l1 = load();
-    println!("topic_map: {total:.2} s (guards before it {guards:.2} s); {k} clusters, {noise} noise of {n} ({:.2}%)", 100.0 * noise as f64 / n as f64);
+    println!(
+        "topic_map: {total:.2} s (guards before it {guards:.2} s); {k} clusters, {noise} noise of {n} ({:.2}%)",
+        100.0 * noise as f64 / n as f64
+    );
     println!(
         "peak heap {:.3} GB = input {:.3} GB + working {:.3} GB ({:.0} bytes per row, scratch included)",
         gb(whole_peak),
@@ -370,14 +449,22 @@ fn map(path: &str, out: &str, o: &Opts) {
     println!("plan estimate: peak {:.3} GB, {:?} s", gb(plan.peak_bytes as usize), plan.seconds);
     let hwm = std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<f64>().unwrap_or(0.0)))
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .map(|l| l.split_whitespace().nth(1).unwrap_or("0").parse::<f64>().unwrap_or(0.0))
+        })
         .unwrap_or(0.0);
     println!("peak RSS (VmHWM) {:.3} GB", hwm * 1024.0 / 1e9);
     println!("load at end: {l1}");
 
     // Outputs: labels, tree levels per row, representatives, keywords, summary.
     std::fs::create_dir_all(out).unwrap();
-    write_file(&format!("{out}/labels.i32"), &format!("i32 {n} 1\n"), (0..n).map(|i| label_code(labels.get(i)).to_le_bytes()));
+    write_file(
+        &format!("{out}/labels.i32"),
+        &format!("i32 {n} 1\n"),
+        (0..n).map(|i| label_code(labels.get(i)).to_le_bytes()),
+    );
     let levels = tm.tree.n_levels().saturating_sub(1);
     let node = |i: usize, lv: usize| match labels.get(i) {
         Label::Cluster(c) => tm.tree.assignment(lv)[c as usize] as i32,
@@ -427,7 +514,10 @@ fn map(path: &str, out: &str, o: &Opts) {
         notes.join(",")
     );
     std::fs::write(format!("{out}/summary.json"), summary).unwrap();
-    println!("wrote {out}/summary.json, labels.i32, tree.i32, reps.tsv{}", if o.terms.is_some() { ", keywords.tsv" } else { "" });
+    println!(
+        "wrote {out}/summary.json, labels.i32, tree.i32, reps.tsv{}",
+        if o.terms.is_some() { ", keywords.tsv" } else { "" }
+    );
 }
 
 /// The crate's c-TF-IDF keywords of every cluster, written to `<out>/keywords.tsv` (cluster, then
@@ -488,21 +578,35 @@ fn graph(path: &str, out: &str, o: &Opts) {
         method: pl.knn.unwrap_or(KnnMethod::Auto),
         probes: o.probes.unwrap_or(pl.probes),
         exact_below: PlanLimits::default().exact_below,
-        refine: o.refine.unwrap_or(KnnParams::default().refine),
-        pool: o.pool.unwrap_or(KnnParams::default().pool),
-        ..Default::default()
+        ..knn_params(o)
     };
     let l = load();
     let t = Instant::now();
     let base = reset_peak();
-    let g = knn_graph(fv, &kp, &c).unwrap();
+    let tl = Timeline { t0: Instant::now(), segs: Mutex::new(Vec::new()) };
+    let cb = |pr: Progress| tl.on(pr);
+    let gc = Control { progress: Some(&cb), ..c };
+    let g = knn_graph(fv, &kp, &gc).unwrap();
+    let total = tl.t0.elapsed().as_secs_f64();
+    let segs = tl.segs.into_inner().unwrap();
+    let mut line = String::from("knn stages:");
+    for (i, sg) in segs.iter().enumerate() {
+        let end = segs.get(i + 1).map_or(total, |x| x.start);
+        write!(line, " {:?} {:.2} (active {:.2})", sg.stage, end - sg.start, sg.last - sg.start).unwrap();
+    }
+    println!("{line}");
     println!(
-        "knn graph ({:?}, {:?}, probes {}, refine {}, pool {}): {:.2} s (reduce {reduce_s:.2} s) (load {l} -> {}); peak heap +{:.3} GB over the {:.3} GB before it",
+        "knn graph ({:?}, {:?}, probes {}, refine {}, pool {} (bits {}), codes {:?}, rerank {}, bits_min_dim {}, code_dims {}): {:.2} s (reduce {reduce_s:.2} s) (load {l} -> {}); peak heap +{:.3} GB over the {:.3} GB before it",
         pl.reduction,
         kp.method,
         kp.probes,
         kp.refine,
         kp.pool,
+        kp.bits_pool,
+        kp.codes,
+        kp.rerank,
+        kp.bits_min_dim,
+        kp.code_dims,
         t.elapsed().as_secs_f64(),
         load(),
         gb(PEAK.load(Relaxed) - base),
@@ -513,7 +617,7 @@ fn graph(path: &str, out: &str, o: &Opts) {
     if !o.layout5 {
         return;
     }
-    let lp = LayoutParams { dim: 5, min_dist: 0.0, ..Default::default() };
+    let lp = LayoutParams { dim: 5, min_dist: 0.0, ..LayoutParams::preset(o.quality) };
     let l = load();
     let t = Instant::now();
     let lay = layout(fv, &g, &lp, &c).unwrap();
@@ -536,7 +640,11 @@ fn graph(path: &str, out: &str, o: &Opts) {
             cl.labels.noise().len()
         );
         if run == 1 {
-            write_file(&format!("{out}/labels5.i32"), &format!("i32 {n} 1\n"), (0..n).map(|i| label_code(cl.labels.get(i)).to_le_bytes()));
+            write_file(
+                &format!("{out}/labels5.i32"),
+                &format!("i32 {n} 1\n"),
+                (0..n).map(|i| label_code(cl.labels.get(i)).to_le_bytes()),
+            );
         }
     }
 }
@@ -589,7 +697,12 @@ fn compare_files(a: &str, b: &str) {
 
 fn plan_only(n: usize, d: usize, o: &Opts) {
     let m = machine();
-    println!("machine: {:.1} GB RAM, {} cores, kernel {:.0} GFLOP/s", gb(m.ram_bytes as usize), m.cores, m.kernel_gflops);
+    println!(
+        "machine: {:.1} GB RAM, {} cores, kernel {:.0} GFLOP/s",
+        gb(m.ram_bytes as usize),
+        m.cores,
+        m.kernel_gflops
+    );
     let p = the_plan(n, d, &m, o);
     for note in &p.notes {
         println!("plan {note}");

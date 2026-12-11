@@ -16,6 +16,7 @@ mod layout;
 mod linalg;
 mod place;
 mod plan;
+mod quality;
 mod reduce;
 mod rng;
 mod segment;
@@ -31,13 +32,14 @@ pub use guard::{Degenerate, InputReport, Reason, ReasonCounts};
 pub use hdbscan::{Clustering, CoreWeights, HdbscanParams, HdbscanPath, Selection, hdbscan};
 pub use keywords::{Keyword, KeywordParams, TermDocs, TermIds, keywords};
 pub use kmeans::{KMeansFit, KMeansParams, kmeans};
-pub use knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
+pub use knn::{KnnCodes, KnnGraph, KnnMethod, KnnParams, knn_graph};
 pub use layout::{Layout, LayoutParams, Optimizer, layout};
 pub use place::{
     Drift, HardReason, MODEL_FORMAT_VERSION, MapModel, ModelParams, ModelParts, ModelSetup, NOISE_NODE, PlaceParams,
     Placement, Staleness, StalenessThresholds, place, staleness,
 };
 pub use plan::{Budget, Hints, Machine, Plan, PlanLimits, PlanNote, calibrate, plan, total_ram};
+pub use quality::Quality;
 pub use reduce::{Reduced, Reduction, quantise, reduce};
 pub use segment::{SegmentParams, segment};
 pub use topic_map::{ClusterSpace, MapReport, Origin, TopicMap, TopicMapParams, topic_map};

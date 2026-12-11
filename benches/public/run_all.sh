@@ -6,7 +6,8 @@
 #   benches/public/run_all.sh [stage ...]     # no stage: all of them, in order
 #
 # Stages: setup fetch prepare build dbpedia dbpedia-compare dbpedia-python arxiv arxiv-python
-# Paths (override with the environment): WORK=/work (data, venv, runs), CARGO_TARGET_DIR as usual.
+# Paths (override with the environment): WORK=/work (data, venv, runs), CARGO_TARGET_DIR (default
+# $WORK/target). `setup` writes ~/env.sh with the PATH and both paths, for jobs started later.
 # Each stage appends to $WORK/logs/<stage>.log; the numbers in docs/BENCHMARKS.md are read from these logs
 # and from the summary.json / *.json files under $WORK/runs. Run one heavy stage at a time: the input
 # alone is 6 GB.
@@ -21,6 +22,9 @@ PY="$VENV/bin/python -I"
 S=$REPO/benches/public/score.py
 B=$WORK/bin/public
 mkdir -p "$WORK/logs" "$RUNS" "$WORK/bin"
+# Tools that `setup` installs, for the stages after it in the same call.
+export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$WORK/target}
 
 setup() {
   # Python 3.12 and the versions measured in docs/BENCHMARKS.md.
@@ -30,6 +34,12 @@ setup() {
   VIRTUAL_ENV=$VENV uv pip install -q numpy==2.5.5 scipy==1.18.1 scikit-learn==1.10.0 umap-learn==0.6.0 \
     pynndescent==0.8.0 hdbscan==0.8.44 fast-hdbscan==0.3.4 numba==0.68.1 pyarrow==26.0.1 "huggingface_hub[cli]"
   command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0
+  # The environment of later jobs (for example one `systemd-run` unit per stage): `source ~/env.sh`.
+  cat > "$HOME/env.sh" <<EOF
+export PATH=\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH
+export CARGO_TARGET_DIR=$CARGO_TARGET_DIR
+export WORK=$WORK
+EOF
 }
 
 fetch() {

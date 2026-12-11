@@ -24,6 +24,7 @@ use crate::control::{Control, Stage};
 use crate::data::{Metric, Vectors};
 use crate::error::{Error, Result, invalid, try_vec};
 use crate::knn::KnnGraph;
+use crate::quality::Quality;
 
 /// How positions are updated from each epoch's summed gradient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +44,12 @@ pub struct LayoutParams {
     pub min_dist: f32,
     /// Scale of the map's clumps.
     pub spread: f32,
-    /// Epochs; `None` means 500 up to 10,000 graph nodes and 200 above (`umap-learn`'s rule).
+    /// Epochs; `None` means 500 up to 10,000 graph nodes and `large_epochs` above (`umap-learn`'s rule,
+    /// with its 200 above 10,000 nodes made a parameter).
     pub epochs: Option<usize>,
+    /// Epochs above 10,000 graph nodes when `epochs` is `None`: 80 in [`Quality::Draft`], the default, and
+    /// `umap-learn`'s 200 in [`Quality::Standard`] and [`Quality::Thorough`] (ruling R19).
+    pub large_epochs: usize,
     /// Initial step size.
     pub learning_rate: f32,
     /// Weight of the push between non-neighbours (`umap-learn`'s `repulsion_strength`).
@@ -56,21 +61,30 @@ pub struct LayoutParams {
 }
 
 impl Default for LayoutParams {
+    /// [`LayoutParams::preset`] of [`Quality::Draft`], the default preset (ruling R16).
     fn default() -> Self {
+        LayoutParams::preset(Quality::Draft)
+    }
+}
+
+impl LayoutParams {
+    /// The layout settings of a preset (ruling R19): `umap-learn`'s defaults (2 dimensions, `min_dist`
+    /// 0.1, plain gradient steps), with 80 epochs above 10,000 nodes in `Draft` and 200 in `Standard` and
+    /// `Thorough`. Up to 10,000 nodes every preset runs 500.
+    pub fn preset(q: Quality) -> LayoutParams {
         LayoutParams {
             dim: 2,
             min_dist: 0.1,
             spread: 1.0,
             epochs: None,
+            large_epochs: if q == Quality::Draft { 80 } else { 200 },
             learning_rate: 1.0,
             repulsion: 1.0,
             negative_samples: 5,
             optimizer: Optimizer::Sgd,
         }
     }
-}
 
-impl LayoutParams {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.dim == 0 {
             return invalid("dim", "must be at least 1");
@@ -92,7 +106,7 @@ impl LayoutParams {
 
     /// Epochs for a graph of `n` nodes.
     pub(crate) fn epochs_for(&self, n: usize) -> usize {
-        self.epochs.unwrap_or(if n <= 10_000 { 500 } else { 200 })
+        self.epochs.unwrap_or(if n <= 10_000 { 500 } else { self.large_epochs })
     }
 
     pub(crate) fn schedule(&self, epochs: usize) -> optimize::Schedule {
@@ -225,6 +239,25 @@ pub fn layout(v: &Vectors, g: &KnnGraph, p: &LayoutParams, c: &Control) -> Resul
         }
     }
     tracing::debug!(rows, elapsed_ms = start.elapsed().as_millis() as u64, "layout total");
+    Ok(Layout { dim, coords: out })
+}
+
+/// The start of a layout without its epochs: the top principal components of the rows, scaled as
+/// [`layout`] scales them, one row per input row (NaN for excluded rows). What [`crate::topic_map`]
+/// returns for the map when [`crate::TopicMapParams::skip_map`] is set.
+pub(crate) fn layout_start(v: &Vectors, g: &KnnGraph, p: &LayoutParams, c: &Control) -> Result<Layout> {
+    p.validate()?;
+    let vnodes = graph_nodes(v, g)?;
+    let dim = p.dim;
+    let _span = tracing::info_span!("layout_init", n = g.len(), d = v.dim(), dim).entered();
+    let mut coords = init::principal_scores(v, &vnodes, dim, c.seed, c)?;
+    init::scale_start(&mut coords, dim, c.seed);
+    let mut out = try_vec(v.len() * dim, f32::NAN)?;
+    for (r, orow) in out.chunks_exact_mut(dim).enumerate() {
+        if let Some(node) = g.node_of_row(r) {
+            orow.copy_from_slice(&coords[node * dim..(node + 1) * dim]);
+        }
+    }
     Ok(Layout { dim, coords: out })
 }
 

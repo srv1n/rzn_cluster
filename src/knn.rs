@@ -12,7 +12,10 @@ use crate::error::{Error, Result, invalid, try_vec};
 use crate::guard::NO_NODE;
 use crate::kmeans::{self, Init};
 use crate::linalg::{BLOCK, dots, push_top};
+use crate::quality::Quality;
+use codes::{Bits, Full, Int8, Rotation, Space};
 
+mod codes;
 mod descent;
 mod join;
 use crate::rng::Rng;
@@ -31,6 +34,52 @@ const SPLIT_FACTOR: usize = 4;
 const DESCENT_DELTA: f64 = 0.001;
 /// Empty slot in a neighbour list.
 const NONE: u32 = u32::MAX;
+/// Values of the mapped rows the partition uses when the search compares codes.
+const SKETCH: usize = 128;
+
+/// True when a partitioned search whose codes would cover `width` values of each row compares `codes`
+/// rather than the full rows.
+pub(crate) fn codes_apply(codes: KnnCodes, width: usize, bits_min_dim: usize) -> bool {
+    match codes {
+        KnnCodes::Full => false,
+        KnnCodes::Bits => width >= bits_min_dim.max(CODES_MIN_DIM),
+        KnnCodes::Int8 => width >= CODES_MIN_DIM,
+    }
+}
+
+/// The values of each row of `dim` values that codes cover: the first `code_dims`, or all when 0.
+pub(crate) fn code_width(code_dims: usize, dim: usize) -> usize {
+    if code_dims == 0 { dim } else { code_dims.min(dim) }
+}
+
+/// The codes of a partitioned search.
+enum Coded {
+    Bits(Bits),
+    Int8(Int8),
+}
+
+/// Rows shorter than this are compared in full whatever [`KnnParams::codes`] says (their full rows are
+/// cheap to compare), and are partitioned on their own values instead of a sketch.
+pub(crate) const CODES_MIN_DIM: usize = 256;
+/// The presets' [`KnnParams::bits_min_dim`] (S20 sweep in `docs/ALGORITHMS.md`).
+pub(crate) const BITS_MIN_DIM: usize = 1024;
+
+/// What the partitioned search and NN-Descent compare while they build the lists (S20, ruling R18).
+/// Each list is then re-ranked on the full vectors, so the graph's distances are exact either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnnCodes {
+    /// The full rows, through the block kernel.
+    Full,
+    /// One bit per value (the signs of the centred, randomly rotated row) and the row's norm: 196 bytes per
+    /// row at 1,536 values. Distances are estimated from the bits that differ (popcount). Used for rows of
+    /// at least [`KnnParams::bits_min_dim`] values, with [`KnnParams::bits_pool`]; shorter rows are compared
+    /// in full. Inside spec 5.3's memory target; [`Quality::Draft`] and [`Quality::Standard`].
+    Bits,
+    /// One byte per value of the centred, rotated row and a scale per row: 1,544 bytes per row at 1,536
+    /// values; distances from `i8 x i8 -> i32` dot products. Above spec 5.3's memory target at 1,536
+    /// values (ruling R17); [`Quality::Thorough`].
+    Int8,
+}
 
 /// How the graph is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +105,7 @@ pub struct KnnParams {
     pub exact_below: usize,
     /// Number of cells; `None` means `cell_factor` times the square root of the kept rows.
     pub cells: Option<usize>,
-    /// Cells per square root of the kept rows when `cells` is `None`.
+    /// Cells per square root of the kept rows when `cells` is `None`. 2 in every preset (S20; 1 before).
     pub cell_factor: f32,
     /// Nearest other cells searched for each row, besides its own, for the lists the descent starts from.
     /// Default 2 (S19, `docs/BENCHMARKS.md`): the descent, not the cell search, brings recall toward the
@@ -70,28 +119,85 @@ pub struct KnnParams {
     /// stops earlier when a round changes fewer than 0.1% of the list entries. 0 keeps the cell search's
     /// lists as they are.
     pub refine: usize,
-    /// Neighbours kept per node while a partitioned graph is built (at least `k`); the nearest `k` of
-    /// them are returned. Recall, time and memory rise with it: the descent's time a little slower than
-    /// its square, its working memory by about 19 to 20 bytes per row and entry. Default 64, the largest
-    /// pool whose working memory meets spec 5.3 at 1M rows (S19, `docs/BENCHMARKS.md`: 1.19 GB on DBpedia
-    /// against the 1.2 GB target). It reaches eval E2's 0.99 recall on 200,000 arXiv rows (0.996) but not
-    /// on 1M DBpedia rows (0.984; 0.99 there needs 80, at 1.57 GB).
+    /// Neighbours kept per node while a partitioned graph is built on full rows or int8 codes (at least
+    /// `k`); the nearest `k` of them are returned. Recall, time and memory rise with it: the descent's time
+    /// a little slower than its square, its working memory by about 19 to 21 bytes per row and entry.
+    /// The preset's: 16 in `Draft`, 24 in `Standard`, 80 in `Thorough` (S20, `docs/BENCHMARKS.md`).
     pub pool: usize,
+    /// The pool when the search compares 1-bit codes ([`KnnCodes::Bits`] on rows of at least
+    /// `bits_min_dim` values). The codes rank neighbours more coarsely, so the same recall needs a longer
+    /// list. The preset's: 32 in `Draft`, 50 in `Standard` (unused in `Thorough`).
+    pub bits_pool: usize,
+    /// What the partitioned search and the descent compare (S20). Codes are used only for rows of at least
+    /// 256 values; shorter rows are compared in full.
+    pub codes: KnnCodes,
+    /// With codes, the entries of each pooled list re-ranked on the full vectors before the nearest `k` are
+    /// kept (at least `k`, at most `pool`; 0 means the whole pool).
+    pub rerank: usize,
+    /// [`KnnCodes::Bits`] is used only when the codes cover at least this many values of each row; shorter
+    /// rows are compared in full. Few bits rank close neighbours too coarsely: in S20 the descent on 1-bit
+    /// codes of 768 values stopped near recall 0.87 where the full rows reach 0.96 in about the same time.
+    /// Default 1024 in every preset; never below 256.
+    pub bits_min_dim: usize,
+    /// Codes cover only the first `code_dims` values of each row (0: all of them); the re-rank still uses
+    /// the full rows. For Matryoshka embeddings, whose prefixes are embeddings themselves. Default 0.
+    pub code_dims: usize,
 }
 
 impl Default for KnnParams {
+    /// [`KnnParams::preset`] of [`Quality::Draft`], the default preset (ruling R16).
     fn default() -> Self {
+        KnnParams::preset(Quality::Draft)
+    }
+}
+
+impl KnnParams {
+    /// The kNN settings of a preset (rulings R16 to R18). Every field stays yours to change afterwards:
+    /// `KnnParams { k: 30, ..KnnParams::preset(Quality::Standard) }`.
+    ///
+    /// | | Draft | Standard | Thorough |
+    /// |---|---|---|---|
+    /// | `codes` | `Bits` | `Bits` | `Int8` |
+    /// | `bits_pool` (1-bit codes, rows of 1,024 values or more) | 32 | 50 | |
+    /// | `pool` (full rows below 1,024 values; int8 codes) | 16 | 24 | 80 |
+    /// | `rerank` | whole pool | whole pool | 32 |
+    ///
+    /// The other fields are the same in every preset: `k` 15, `probes` 2, `refine` 10, `cell_factor` 2
+    /// (S20: twice the cells halve the cell search), `bits_min_dim` 1,024, `code_dims` 0. The recall each
+    /// preset measured on the crate's public sets is in `docs/BENCHMARKS.md` (S20).
+    pub fn preset(q: Quality) -> KnnParams {
+        let (codes, pool, bits_pool, rerank) = match q {
+            Quality::Draft => (KnnCodes::Bits, 16, 32, 0),
+            Quality::Standard => (KnnCodes::Bits, 24, 50, 0),
+            Quality::Thorough => (KnnCodes::Int8, 80, 80, 32),
+        };
         KnnParams {
             k: 15,
             method: KnnMethod::Auto,
             exact_below: 30_000,
             cells: None,
-            cell_factor: 1.0,
+            cell_factor: 2.0,
             probes: 2,
             dup_eps: 0.0,
             refine: 10,
-            pool: 64,
+            pool,
+            bits_pool,
+            codes,
+            rerank,
+            bits_min_dim: BITS_MIN_DIM,
+            code_dims: 0,
         }
+    }
+
+    /// The pool a partitioned search of rows of `dim` values keeps: `bits_pool` with 1-bit codes, `pool`
+    /// otherwise.
+    pub(crate) fn pool_for(&self, dim: usize) -> usize {
+        if self.codes == KnnCodes::Bits && self.coded(dim) { self.bits_pool } else { self.pool }
+    }
+
+    /// True when a partitioned search of rows of `dim` values compares codes.
+    pub(crate) fn coded(&self, dim: usize) -> bool {
+        codes_apply(self.codes, code_width(self.code_dims, dim), self.bits_min_dim)
     }
 }
 
@@ -285,23 +391,58 @@ pub fn knn_graph(v: &Vectors, p: &KnnParams, c: &Control) -> Result<KnnGraph> {
     let mut pool_lists: Option<(Vec<u32>, usize)> = None;
     let (mut ids, mut dist, cells) = if partitioned {
         let n_cells = p.cells.unwrap_or(((n as f64).sqrt() * p.cell_factor as f64).round() as usize).clamp(1, n);
-        let mut cells = Cells::build(v, n_cells, p.probes, c)?;
+        let full = Full { v, sq: &sq };
+        let coded = p.refine > 0 && p.coded(v.dim());
+        // Rows of at least `CODES_MIN_DIM` values are mapped first (and encoded, with codes), and the cells
+        // are found on a sketch of the mapped rows (their first `SKETCH` values, a random projection), which
+        // costs a fraction of k-means on the full rows (S20).
+        let sketched = v.dim() >= CODES_MIN_DIM;
+        let sw = if sketched { SKETCH } else { 0 };
+        let rot = if coded || sketched {
+            Some(Rotation::new(v, if coded { code_width(p.code_dims, v.dim()) } else { v.dim() }, c.seed, c)?)
+        } else {
+            None
+        };
+        let (sketch, space) = match &rot {
+            Some(rot) if coded => {
+                if p.codes == KnnCodes::Int8 {
+                    let (q, s) = Int8::new(v, rot, sw, c)?;
+                    (s, Some(Coded::Int8(q)))
+                } else {
+                    let (b, s) = Bits::new(v, rot, sw, c)?;
+                    (s, Some(Coded::Bits(b)))
+                }
+            }
+            Some(rot) => (rot.sketch(v, sw, c)?, None),
+            None => (Vec::new(), None),
+        };
+        drop(rot);
+        let mut cells = if sw > 0 {
+            Cells::build_on_sketch(v, &sketch, sw, n_cells, p.probes, c)?
+        } else {
+            Cells::build(v, n_cells, p.probes, c)?
+        };
+        drop(sketch);
         let (ids, dist) = if p.refine == 0 {
-            cells.search(v, &sq, p.probes, None, p.k, true, c)?
+            cells.search(v, &full, p.probes, None, p.k, true, c)?
         } else {
             // Lists of `pool` entries from the cell search, improved by NN-Descent, then cut to k.
-            let pool = p.pool.max(p.k).min(n - 1);
-            let (mut ids, mut dist) = cells.search(v, &sq, p.probes, None, pool, false, c)?;
-            // Each row's probe cells served the search; a repair search finds its own.
-            cells.near = None;
-            let dp = descent::DescentParams { rounds: p.refine, sample: pool, delta: DESCENT_DELTA };
-            descent::descent(v, &sq, &mut ids, &mut dist, pool, dp, &cells.members, c)?;
+            let pool = p.pool_for(v.dim()).max(p.k).min(n - 1);
+            let (ids, dist) = match &space {
+                None => pooled(v, &full, &mut cells, p, pool, c)?,
+                Some(Coded::Bits(b)) => pooled(v, b, &mut cells, p, pool, c)?,
+                Some(Coded::Int8(q)) => pooled(v, q, &mut cells, p, pool, c)?,
+            };
+            drop(space);
+            // Re-rank: the first `r` entries of each list on the full vectors (the codes' order is an
+            // estimate; the kernel's is exact up to rounding, so only the first k are re-ranked).
+            let r = if coded { if p.rerank == 0 { pool } else { p.rerank.clamp(p.k, pool) } } else { p.k };
+            let (ri, rd) = rerank(v, &ids, &dist, pool, r)?;
             let mut oi = try_vec(n * p.k, NONE)?;
             let mut od = try_vec(n * p.k, f32::INFINITY)?;
-            oi.par_chunks_mut(p.k).zip(od.par_chunks_mut(p.k)).enumerate().for_each(|(u, (ri, rd))| {
-                ri.copy_from_slice(&ids[u * pool..u * pool + p.k]);
-                rd.copy_from_slice(&dist[u * pool..u * pool + p.k]);
-                polish(v, u, ri, rd);
+            oi.par_chunks_mut(p.k).zip(od.par_chunks_mut(p.k)).enumerate().for_each(|(u, (a, b))| {
+                a.copy_from_slice(&ri[u * r..u * r + p.k]);
+                b.copy_from_slice(&rd[u * r..u * r + p.k]);
             });
             if p.dup_eps > 0.0 {
                 pool_lists = Some((ids, pool));
@@ -353,6 +494,38 @@ fn count_zero(v: &Vectors, g: &KnnGraph) -> u64 {
             g.distances(i).iter().filter(|&&d| d <= f32::EPSILON * scale).count() as u64
         })
         .sum()
+}
+
+/// The partitioned search for lists of `pool` entries, then NN-Descent on them, both comparing what `space`
+/// holds.
+fn pooled<S: Space>(
+    v: &Vectors,
+    space: &S,
+    cells: &mut Cells,
+    p: &KnnParams,
+    pool: usize,
+    c: &Control,
+) -> Result<(Vec<u32>, Vec<f32>)> {
+    let (mut ids, mut dist) = cells.search(v, space, p.probes, None, pool, false, c)?;
+    // Each row's probe cells served the search; a repair search finds its own.
+    cells.near = None;
+    let dp = descent::DescentParams { rounds: p.refine, sample: pool, delta: DESCENT_DELTA };
+    descent::descent(space, v.n_nodes(), &mut ids, &mut dist, pool, dp, &cells.members, c)?;
+    Ok((ids, dist))
+}
+
+/// The first `r` entries of each list of `kk` (`ids`, `dist`), with distances recomputed on the full
+/// vectors ([`polish`]) and sorted by (distance, id).
+fn rerank(v: &Vectors, ids: &[u32], dist: &[f32], kk: usize, r: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    let n = ids.len() / kk.max(1);
+    let mut oi = try_vec(n * r, NONE)?;
+    let mut od = try_vec(n * r, f32::INFINITY)?;
+    oi.par_chunks_mut(r).zip(od.par_chunks_mut(r)).enumerate().for_each(|(u, (a, b))| {
+        a.copy_from_slice(&ids[u * kk..u * kk + r]);
+        b.copy_from_slice(&dist[u * kk..u * kk + r]);
+        polish(v, u, a, b);
+    });
+    Ok((oi, od))
 }
 
 /// Turns the squared distances used while searching into distances.
@@ -567,6 +740,47 @@ fn nearest_cells(v: &Vectors, centroids: &[f32], t: usize, c: &Control) -> Resul
 }
 
 impl Cells {
+    /// [`Cells::build`] on `sketch` (`sw` values per node of `v`, node order) instead of the rows, with
+    /// each cell's centroid then the mean of its members' rows of `v`, so the centroids live in the rows'
+    /// space as `place` needs them. Falls back to [`Cells::build`] on `v` if the guards would drop or
+    /// collapse a sketch row (two rows with the same sketch).
+    fn build_on_sketch(
+        v: &Vectors,
+        sketch: &[f32],
+        sw: usize,
+        n_cells: usize,
+        probes: usize,
+        c: &Control,
+    ) -> Result<Cells> {
+        let sv = Vectors::new(sketch, sw, Metric::Euclidean)?;
+        if sv.n_nodes() != v.n_nodes() {
+            return Cells::build(v, n_cells, probes, c);
+        }
+        let mut cells = Cells::build(&sv, n_cells, probes, c)?;
+        let d = v.dim();
+        let m = cells.len();
+        let mut centroids = try_vec(m * d, 0f32)?;
+        centroids.par_chunks_mut(d).enumerate().for_each(|(cell, out)| {
+            let mut buf = Vec::new();
+            let mut sum = vec![0f64; d];
+            let members = cells.members(cell);
+            for part in members.chunks(256) {
+                v.gather(part, &mut buf);
+                for row in buf.chunks_exact(d) {
+                    for (a, &x) in sum.iter_mut().zip(row) {
+                        *a += f64::from(x);
+                    }
+                }
+            }
+            let inv = 1.0 / members.len().max(1) as f64;
+            for (o, &a) in out.iter_mut().zip(&sum) {
+                *o = (a * inv) as f32;
+            }
+        });
+        cells.centroids = centroids;
+        Ok(cells)
+    }
+
     fn len(&self) -> usize {
         self.offsets.len() - 1
     }
@@ -776,7 +990,7 @@ fn collapse(
     }
     if !affected.is_empty() {
         let (ri, rd) = match cells {
-            Some((cl, probes)) => cl.search(v, sq, *probes, Some((&affected, &keep)), k, true, c)?,
+            Some((cl, probes)) => cl.search(v, &Full { v, sq }, *probes, Some((&affected, &keep)), k, true, c)?,
             None => exact(v, sq, &affected, Some(&keep), k, c)?,
         };
         for (a, &i) in affected.iter().enumerate() {

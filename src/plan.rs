@@ -29,8 +29,10 @@
 
 use crate::error::{Result, invalid};
 use crate::hdbscan::HdbscanPath;
-use crate::knn::KnnMethod;
+use crate::knn::{KnnCodes, KnnMethod, KnnParams, code_width, codes_apply};
+use crate::layout::LayoutParams;
 use crate::linalg::dots;
+use crate::quality::Quality;
 use crate::reduce::Reduction;
 use rayon::prelude::*;
 use std::fmt;
@@ -221,8 +223,29 @@ pub struct PlanLimits {
     /// working peak was 624 bytes per row with scratch; rounded up to 600).
     pub bytes_per_row: u64,
     /// Rule 2: neighbours kept per row while a partitioned kNN graph is built ([`crate::KnnParams::pool`];
-    /// [`crate::topic_map`] sets it from its kNN parameters). Default: `KnnParams::default().pool`.
+    /// [`crate::topic_map`] sets it from its kNN parameters). Default: the preset's.
     pub pool: usize,
+    /// Rules 2 and 8: the pool when the step compares 1-bit codes ([`crate::KnnParams::bits_pool`]; set by
+    /// [`crate::topic_map`]).
+    pub bits_pool: usize,
+    /// Rules 2 and 8: what the partitioned kNN step compares ([`crate::KnnParams::codes`]; set by
+    /// [`crate::topic_map`]). Codes add their bytes per row to rule 2 for rows of at least 256 values.
+    /// With [`KnnCodes::Int8`] (the `Thorough` preset), a plan whose peak does not fit takes the `Standard`
+    /// preset's kNN settings instead (ruling R17).
+    pub codes: KnnCodes,
+    /// Rule 8: entries of each list re-ranked on the full vectors when the step compares codes
+    /// ([`crate::KnnParams::rerank`]; set by [`crate::topic_map`]).
+    pub rerank: usize,
+    /// Rules 2 and 8: see [`crate::KnnParams::bits_min_dim`] (set by [`crate::topic_map`]).
+    pub bits_min_dim: usize,
+    /// Rules 2 and 8: see [`crate::KnnParams::code_dims`] (set by [`crate::topic_map`]).
+    pub code_dims: usize,
+    /// Rule 8: layout epochs above 10,000 rows ([`crate::LayoutParams::large_epochs`]; set by
+    /// [`crate::topic_map`] from the map's). 80 in `Draft`, 200 otherwise.
+    pub large_epochs: usize,
+    /// Rule 8: layouts run: 2 (the map and the clustering space), 1 when the map is skipped
+    /// ([`crate::TopicMapParams::skip_map`]; set by [`crate::topic_map`]).
+    pub layouts: usize,
     /// Rule 2: working memory of the partitioned kNN step per fitted row and pool entry: the lists (id,
     /// distance and flag), NN-Descent's sampled candidate sets and its proposals (S19 on the x86 box,
     /// counting allocator, 1M by 1,536: 20.2, 19.0, 19.3, 18.6, 20.1 and 19.7 bytes per row and entry at
@@ -254,6 +277,25 @@ pub struct PlanLimits {
     /// than the pool squared: at pool 48 it was 2.4e-10 and 2.8e-10 (estimated 11% and 24% short), at 80 1.7e-10
     /// (estimated long). (S14's single refinement pass was 2.5e-7 per row and value.)
     pub refine_value_core_seconds: f64,
+    /// Rule 8: core-seconds per row and value of encoding the rows into codes. 1.5e-8 (S20, x86: 3 s for
+    /// 1M by 1,536 on 8 cores).
+    pub encode_value_core_seconds: f64,
+    /// Rule 8: core-seconds per compared pair and 64-bit word of the cell search on 1-bit codes, pairs
+    /// counted with `sqrt(rows)` cells. 8e-10 (S20, x86, DBpedia 1M).
+    pub bits_pair_word_core_seconds: f64,
+    /// Rule 8: core-seconds of NN-Descent on 1-bit codes per row, 64-bit word and squared pool entry.
+    /// 7e-9 (S20, x86, DBpedia 1M: within about 30% at pools 32 to 52; the time is closer to linear in
+    /// the pool, as bookkeeping dominates).
+    pub bits_refine_word_core_seconds: f64,
+    /// Rule 8: core-seconds per compared pair and value of the cell search on int8 codes. 3.5e-11 (S20,
+    /// x86 with AVX2, DBpedia 1M).
+    pub int8_pair_value_core_seconds: f64,
+    /// Rule 8: core-seconds of NN-Descent on int8 codes per row, value and squared pool entry, with its
+    /// re-rank. 1.4e-10 (S20, x86 with AVX2, DBpedia 1M at pool 64).
+    pub int8_refine_value_core_seconds: f64,
+    /// Rule 8: core-seconds per row, value and re-ranked entry of re-ranking code lists on the full
+    /// vectors. 2e-10 (S20; not separated from the descent in the measurements).
+    pub rerank_value_core_seconds: f64,
     /// Rule 8: core-seconds per row and value of one layout's fuzzy graph and start (S14: 5.2e-8 at
     /// 1M by 768, 4e-8 at 100k).
     pub layout_value_core_seconds: f64,
@@ -272,13 +314,31 @@ pub struct PlanLimits {
 }
 
 impl Default for PlanLimits {
+    /// [`PlanLimits::preset`] of [`Quality::Draft`], the default preset (ruling R16).
     fn default() -> Self {
+        PlanLimits::preset(Quality::Draft)
+    }
+}
+
+impl PlanLimits {
+    /// The planner's limits for a preset: its kNN pool, codes and re-rank depth
+    /// ([`KnnParams::preset`]) and its layout epochs ([`LayoutParams::preset`]); every other value is the
+    /// same in all presets.
+    pub fn preset(q: Quality) -> PlanLimits {
+        let kp = KnnParams::preset(q);
         PlanLimits {
             k: 15,
             exact_below: 30_000,
             probes: 2,
             bytes_per_row: 600,
-            pool: crate::knn::KnnParams::default().pool,
+            pool: kp.pool,
+            bits_pool: kp.bits_pool,
+            codes: kp.codes,
+            rerank: kp.rerank,
+            bits_min_dim: kp.bits_min_dim,
+            code_dims: kp.code_dims,
+            large_epochs: LayoutParams::preset(q).large_epochs,
+            layouts: 2,
             pool_bytes: POOL_BYTES,
             reserve_bytes: 2_000_000_000,
             min_dim: 512,
@@ -287,11 +347,36 @@ impl Default for PlanLimits {
             hdbscan_exact_below: 5_000,
             kernel_efficiency: 0.7,
             refine_value_core_seconds: 2.1e-10,
+            encode_value_core_seconds: 1.5e-8,
+            bits_pair_word_core_seconds: 8e-10,
+            bits_refine_word_core_seconds: 7e-9,
+            int8_pair_value_core_seconds: 3.5e-11,
+            int8_refine_value_core_seconds: 1.4e-10,
+            rerank_value_core_seconds: 2e-10,
             layout_value_core_seconds: 5e-8,
             epoch_core_seconds: 3.5e-6,
             pair_core_seconds: 4e-8,
             graph_row_core_seconds: 2e-4,
             copy_bytes_per_second: 3e9,
+        }
+    }
+
+    /// The pool of a partitioned kNN step on rows of `dim` values: `bits_pool` with 1-bit codes.
+    pub(crate) fn pool_for(&self, dim: usize) -> usize {
+        if self.codes == KnnCodes::Bits && self.code_bytes(dim) > 0 { self.bits_pool } else { self.pool }
+    }
+
+    /// Bytes per row of the kNN step's codes for rows of `dim` values: 0 when it compares full rows.
+    pub(crate) fn code_bytes(&self, dim: usize) -> u64 {
+        let width = code_width(self.code_dims, dim);
+        if !codes_apply(self.codes, width, self.bits_min_dim) {
+            return 0;
+        }
+        let padded = width.div_ceil(64) as u64 * 64;
+        match self.codes {
+            KnnCodes::Full => 0,
+            KnnCodes::Bits => padded / 8 + 4,
+            KnnCodes::Int8 => padded + 8,
         }
     }
 }
@@ -324,6 +409,13 @@ pub struct Plan {
     pub knn: Option<KnnMethod>,
     /// Probes of a partitioned kNN search.
     pub probes: usize,
+    /// What the partitioned kNN step compares, its pool and its re-rank depth: the caller's (from
+    /// [`PlanLimits`]), or the `Standard` preset's when a `Thorough` plan did not fit (ruling R17).
+    pub codes: KnnCodes,
+    /// See `codes`.
+    pub pool: usize,
+    /// See `codes`.
+    pub rerank: usize,
     /// Rows fitted; when below the rows of the input, the others are placed on the fitted map.
     pub fit_rows: usize,
     /// HDBSCAN path: [`HdbscanPath::Exact`] or [`HdbscanPath::Graph`] (rule 7).
@@ -342,6 +434,10 @@ const GB: f64 = 1e9;
 
 /// `PlanLimits::pool_bytes`'s default (S19, `docs/BENCHMARKS.md`).
 const POOL_BYTES: u64 = 21;
+
+/// Spec 5.3's working memory per row (beside 0.5 GB), which Draft and Standard keep and Thorough may
+/// exceed (ruling R17).
+const SPEC_ROW_BYTES: u64 = 700;
 
 fn gb(b: u64) -> String {
     if (b as f64) < GB { format!("{:.1} MB", b as f64 / 1e6) } else { format!("{:.1} GB", b as f64 / GB) }
@@ -385,12 +481,13 @@ impl Ctx<'_> {
         !self.neighbors && fit > self.l.exact_below
     }
 
-    /// Working memory per fitted row: `bytes_per_row`, or the kNN step's when that is more.
-    fn row_bytes(&self, fit: usize) -> u64 {
+    /// Working memory per fitted row at working dimension `dim`: `bytes_per_row`, or the kNN step's (its
+    /// pool and its codes) when that is more.
+    fn row_bytes(&self, fit: usize, dim: usize) -> u64 {
         if !self.pooled(fit) {
             return self.l.bytes_per_row;
         }
-        let knn = self.l.pool_bytes.saturating_mul(self.l.pool as u64);
+        let knn = self.l.pool_bytes.saturating_mul(self.l.pool_for(dim) as u64).saturating_add(self.l.code_bytes(dim));
         self.l.bytes_per_row.max(knn)
     }
 
@@ -418,7 +515,7 @@ impl Ctx<'_> {
                 .saturating_add(64);
             scratch = scratch.saturating_add(mul(PLACE_CHUNK as u64, row));
         }
-        copy.saturating_add(mul(self.row_bytes(fit), fit_u)).saturating_add(scratch)
+        copy.saturating_add(mul(self.row_bytes(fit, c.dim), fit_u)).saturating_add(scratch)
     }
 
     /// Estimated seconds; `None` without a kernel rate.
@@ -446,19 +543,43 @@ impl Ctx<'_> {
                 let train = 2.0 * 10.0 * 64.0 * cells * cells * m;
                 let assign = 2.0 * f * cells * m;
                 let join = 2.0 * f * probes * (f / cells) * m;
-                // NN-Descent: about 2 pool² dot products per row over its rounds, through small kernel
-                // calls on rows gathered from all over the input; per row, value and squared pool entry.
-                let pool = l.pool as f64;
-                let refine = f * m * pool * pool * l.refine_value_core_seconds / cores;
-                (train + assign + join) / (rate * l.kernel_efficiency) + refine
+                // NN-Descent: about 2 pool² comparisons per row over its rounds, through small kernel
+                // calls on rows gathered from all over the input; per row, value (or word) and squared pool
+                // entry. With codes, the join and the descent compare codes, then the lists are re-ranked.
+                let pool = l.pool_for(c.dim) as f64;
+                let pairs = f * probes * (f / cells);
+                let coded = l.code_bytes(c.dim) > 0;
+                let kernel = if coded { train + assign } else { train + assign + join };
+                let cw = code_width(l.code_dims, c.dim) as f64;
+                let rest = match l.codes {
+                    _ if !coded => f * m * pool * pool * l.refine_value_core_seconds,
+                    KnnCodes::Full => 0.0,
+                    KnnCodes::Bits => {
+                        let words = (cw / 64.0).ceil();
+                        pairs * words * l.bits_pair_word_core_seconds
+                            + f * words * pool * pool * l.bits_refine_word_core_seconds
+                    }
+                    KnnCodes::Int8 => {
+                        pairs * cw * l.int8_pair_value_core_seconds
+                            + f * cw * pool * pool * l.int8_refine_value_core_seconds
+                    }
+                };
+                let rerank = if coded {
+                    f * (cw * l.encode_value_core_seconds
+                        + m * (l.rerank.max(l.k) as f64) * l.rerank_value_core_seconds)
+                } else {
+                    0.0
+                };
+                kernel / (rate * l.kernel_efficiency) + (rest + rerank) / cores
             } else {
                 2.0 * f * f * m / (rate * l.kernel_efficiency)
             };
         }
-        // Two layouts (map and clustering space), each with its fuzzy graph and start, then its epochs.
-        let epochs = if fit <= 10_000 { 500.0 } else { 200.0 };
+        // The layouts (map and clustering space), each with its fuzzy graph and start, then its epochs.
+        let epochs = if fit <= 10_000 { 500.0 } else { l.large_epochs as f64 };
+        let layouts = l.layouts as f64;
         t += 2.0 * f * m * l.layout_value_core_seconds / cores;
-        t += 2.0 * epochs * f * l.epoch_core_seconds / cores;
+        t += layouts * epochs * f * l.epoch_core_seconds / cores;
         t += if fit <= l.hdbscan_exact_below {
             f * f * l.pair_core_seconds / cores
         } else {
@@ -495,12 +616,37 @@ impl Ctx<'_> {
 /// ```
 pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
     let _span = tracing::info_span!("plan", n, d).entered();
-    let l = &h.limits;
     let def = PlanLimits::default();
-    let ctx = Ctx { n, d, m, l, neighbors: h.has_neighbors };
-    let avail = m.ram_bytes.saturating_sub(l.reserve_bytes);
+    let avail = m.ram_bytes.saturating_sub(h.limits.reserve_bytes);
     let mut notes = Vec::new();
     let note = |rule: u8, value: f64, limit: f64, text: String| PlanNote { rule, value, limit, text };
+    // Ruling R17: int8 codes (the Thorough preset) may exceed spec 5.3; when the plan at full dimension
+    // does not fit in memory, the kNN step takes the Standard preset's settings.
+    let mut owned = h.limits.clone();
+    let mut fallback = None;
+    if owned.codes == KnnCodes::Int8 && !h.has_neighbors {
+        let fit0 = if n > owned.fit_cap { owned.fit_cap } else { n };
+        let ctx = Ctx { n, d, m, l: &owned, neighbors: false };
+        let peak = ctx.peak(Cand { dim: d, int8: false }, fit0);
+        if ctx.pooled(fit0) && peak > avail {
+            let std = KnnParams::preset(Quality::Standard);
+            fallback = Some(format!(
+                "Thorough's int8 codes would need {} ({} bytes per fitted row), over the {} available: \
+                 Standard's kNN settings instead (1-bit codes, pool {} or {} on full rows, ruling R17)",
+                gb(peak),
+                ctx.row_bytes(fit0, d),
+                gb(avail),
+                std.bits_pool,
+                std.pool
+            ));
+            owned.codes = std.codes;
+            owned.pool = std.pool;
+            owned.bits_pool = std.bits_pool;
+            owned.rerank = std.rerank;
+        }
+    }
+    let l = &owned;
+    let ctx = Ctx { n, d, m, l, neighbors: h.has_neighbors };
 
     // Candidates in the order of ruling R9: full, int8, then Matryoshka sizes from largest, not below
     // min_dim (rule 4).
@@ -584,30 +730,42 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
     // Rule 2.
     let peak = ctx.peak(cand, fit);
     let ok_mem = peak <= avail;
+    let row_bytes = ctx.row_bytes(fit, dim);
+    let code_bytes = if ctx.pooled(fit) { l.code_bytes(dim) } else { 0 };
+    let why = if row_bytes > l.bytes_per_row {
+        let codes = match l.codes {
+            _ if code_bytes == 0 => String::new(),
+            KnnCodes::Int8 => format!(" + {code_bytes} for its int8 codes"),
+            _ => format!(" + {code_bytes} for its 1-bit codes"),
+        };
+        let measured = if l.pool_bytes == def.pool_bytes { ", measured in S19" } else { "" };
+        let over = if l.codes == KnnCodes::Int8 && code_bytes > 0 && row_bytes > SPEC_ROW_BYTES {
+            format!("; above spec 5.3's {SPEC_ROW_BYTES} bytes per row, which Thorough may exceed (ruling R17)")
+        } else {
+            String::new()
+        };
+        format!(
+            " (the kNN step's: {} per entry of its pool of {}{measured}{codes}{over})",
+            l.pool_bytes,
+            l.pool_for(dim)
+        )
+    } else if l.bytes_per_row == def.bytes_per_row {
+        " (measured in S14)".to_string()
+    } else {
+        String::new()
+    };
+    let back = fallback.map_or(String::new(), |f| format!("; {f}"));
     notes.push(note(
         2,
         peak as f64,
         avail as f64,
         format!(
-            "peak {} {} {} available ({} RAM less {} reserve); {} bytes per fitted row{}",
+            "peak {} {} {} available ({} RAM less {} reserve); {row_bytes} bytes per fitted row{why}{back}",
             gb(peak),
             if ok_mem { "within" } else { "exceeds" },
             gb(avail),
             gb(m.ram_bytes),
             gb(l.reserve_bytes),
-            ctx.row_bytes(fit),
-            if ctx.row_bytes(fit) > l.bytes_per_row {
-                format!(
-                    " (the kNN step's: {} per entry of its pool of {}{})",
-                    l.pool_bytes,
-                    l.pool,
-                    if l.pool_bytes == def.pool_bytes { ", measured in S19" } else { "" }
-                )
-            } else if l.bytes_per_row == def.bytes_per_row {
-                " (measured in S14)".to_string()
-            } else {
-                String::new()
-            }
         ),
     ));
 
@@ -716,6 +874,9 @@ pub fn plan(n: usize, d: usize, m: &Machine, b: &Budget, h: &Hints) -> Plan {
         reduction,
         knn,
         probes: l.probes,
+        codes: l.codes,
+        pool: l.pool_for(dim),
+        rerank: l.rerank,
         fit_rows: fit,
         hdbscan,
         working_copy: fit >= n && n > 0 && ctx.copies(cand),

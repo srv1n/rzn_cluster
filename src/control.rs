@@ -74,6 +74,8 @@ pub enum Stage {
     Describe,
     /// Searching again the neighbour lists that lost an entry when near duplicates were collapsed.
     Repair,
+    /// Compressing the rows into the codes the neighbour search compares (1-bit or int8, S20).
+    Encode,
 }
 
 impl Stage {
@@ -94,6 +96,7 @@ impl Stage {
             Stage::Refine => 12,
             Stage::Describe => 13,
             Stage::Repair => 14,
+            Stage::Encode => 15,
         }
     }
 }
