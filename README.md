@@ -6,7 +6,7 @@ the machine.
 
 ```toml
 [dependencies]
-rzn_cluster = "0.3"
+rzn_cluster = "0.4"
 ```
 
 This page starts from zero. If you already know what embeddings, UMAP and HDBSCAN are, skip to

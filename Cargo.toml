@@ -1,6 +1,6 @@
 [package]
 name = "rzn_cluster"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Topic maps from embedding vectors: kNN graph, UMAP layout, HDBSCAN, k-means and topic trees in pure Rust, with no system libraries"
