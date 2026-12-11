@@ -550,15 +550,17 @@ in 18.8 s on arXiv).
   The planner counts 3,224 bytes per row and says so; with less than about 5 GB free it falls back to Standard's
   settings.
 
-### Matryoshka 512 with 1-bit codes
+### Matryoshka 768 and 512 with 1-bit codes
 
 `text-embedding-3-large` is Matryoshka-trained: its first 512 values are themselves an embedding (S18 measured
-the 512 and 256 cuts). Five ways to search DBpedia 1M, every recall against exact neighbours **on the full 1,536
+the 512 and 256 cuts), and so are its first 768. Six ways to search DBpedia 1M, every recall against exact neighbours **on the full 1,536
 values** (the same truth as above), so what a cut loses shows. All at `Draft`'s kNN settings (pool 32) and, for
 the `topic_map` columns, `Draft`'s layouts as first measured (80 epochs for both layouts, the same for every row;
 none of them collapsed).
 ARI against row 1; the seed floor is row 1 against itself at seed 2. Working heap: the kNN step's, above the
-input and (rows 3 and 4) above the 2.05 GB 512-value copy the run keeps beside the input.
+input and (rows 3, 4 and 6) above the cut copy the run keeps beside the input (2.05 GB at 512 values, 3.07 GB at
+768). Row 6 was added later (S20b, owner's request) with the same binary and settings; it sets 1-bit codes
+explicitly (`bits_min_dim` 768), since the presets search rows under 1,024 values in full.
 
 | Setup | Bytes/row searched | kNN time (s) | Recall@15 vs full-1536 truth | topic_map time (s) | ARI all / clustered vs full f32 | Working heap (GB) |
 |---|---|---|---|---|---|---|
@@ -568,13 +570,16 @@ input and (rows 3 and 4) above the 2.05 GB 512-value copy the run keeps beside t
 | 3. Matryoshka 512, `f32` (cut and renormalised) | 2,048 | 63.7 + 1.4 cut | 0.7654 | 202.0 | 0.546 / 0.905 | 0.600 + 2.05 copy |
 | 4. Matryoshka 512, 1-bit codes, re-rank on 512 | 68 | 32.4 + 1.3 cut | 0.6685 | 171.6 | 0.506 / 0.826 | 0.669 + 2.05 copy |
 | 5. 1-bit codes of the 512 prefix, re-rank on the full 1,536 (`code_dims` 512) | 68 | 35.0 | 0.6974 | 176.7 | 0.555 / 0.919 | 0.677 |
+| 6. Matryoshka 768, 1-bit codes, re-rank on 768 | 100 | 33.0 + 1.9 cut | 0.7565 | 194.5 | 0.560 / 0.858 | 0.703 + 3.07 copy |
 
 - **The cut costs more neighbours than the codes do.** 1-bit codes of all 1,536 values keep 0.893 of the true
-  neighbours; the 512 cut keeps 0.765 even in `f32`, and 0.67 to 0.70 with 1-bit codes. Row 5 re-ranks on the
+  neighbours; the 512 cut keeps 0.765 even in `f32`, and 0.67 to 0.70 with 1-bit codes. The 768 cut with 1-bit
+  codes keeps 0.757, about what the 512 cut keeps in `f32`, in the same kNN time as row 4 (33 s): half the bits of
+  row 2 lose 0.14 of the recall and save 12 s. Row 5 re-ranks on the
   full rows but still finds only 0.697: the candidates the 512-value codes bring are the wrong ones, and re-ranking
   cannot add a neighbour that is not in the pool.
 - **Row 2 is the best trade here**: faster than rows 1 and 3, closer to exact than rows 3 to 5, and its clusters
-  agree with row 1's above the seed floor (0.660 against 0.601), while rows 3 to 5 fall below it (0.51 to 0.56). Rows 4 and 5
+  agree with row 1's above the seed floor (0.660 against 0.601), while rows 3 to 6 fall below it (0.51 to 0.56). Rows 4 and 5
   save 10 to 13 s of kNN over row 2 for a quarter fewer true neighbours. Row 5 needed one new setting
   (`KnnParams::code_dims`).
 
