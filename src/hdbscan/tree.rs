@@ -215,6 +215,11 @@ struct Condensed {
     /// Largest finite density level among the rows of each cluster (points leaving it, children born).
     death: Vec<f64>,
     has_child: Vec<bool>,
+    /// Largest density level among the rows of each cluster, infinite ones included (`max_lambdas` of the
+    /// `hdbscan` library; it decides which rows a single root cluster keeps).
+    top: Vec<f64>,
+    /// Smallest density level of any row of the tree (the root's epsilon with `allow_single_cluster`).
+    floor: f64,
     /// Cluster each node left, and the density level at which it left.
     point_cluster: Vec<u32>,
     point_lambda: Vec<f64>,
@@ -229,6 +234,12 @@ impl Condensed {
         if lam.is_finite() && lam > self.death[c] {
             self.death[c] = lam;
         }
+        if lam > self.top[c] {
+            self.top[c] = lam;
+        }
+        if lam < self.floor {
+            self.floor = lam;
+        }
     }
 
     fn new_cluster(&mut self, parent: u32, lam: f64, size: u64) -> u32 {
@@ -239,6 +250,7 @@ impl Condensed {
         self.size.push(size);
         self.death.push(0.0);
         self.has_child.push(false);
+        self.top.push(0.0);
         id
     }
 }
@@ -252,6 +264,8 @@ fn condense(h: &Hierarchy, core: &[f32], min_size: u64) -> Result<Condensed> {
         size: vec![h.size[h.root as usize]],
         death: vec![0.0],
         has_child: vec![false],
+        top: vec![0.0],
+        floor: f64::INFINITY,
         point_cluster: try_vec(n, 0u32)?,
         point_lambda: try_vec(n, 0f64)?,
     };
@@ -300,39 +314,164 @@ fn condense(h: &Hierarchy, core: &[f32], min_size: u64) -> Result<Condensed> {
     Ok(t)
 }
 
-/// Which clusters are selected; the root never is.
-fn select(t: &Condensed, selection: Selection) -> Vec<bool> {
+/// Core distances times `alpha`, or `None` when alpha is 1. Edges built over these weigh
+/// `max(alpha core(a), alpha core(b), dist)`, alpha times the library's `max(core(a), core(b), dist / alpha)`:
+/// the same spanning tree, put back to scale by [`unscale`].
+pub(crate) fn scaled_core(core: &[f32], alpha: f64) -> Result<Option<Vec<f32>>> {
+    if alpha == 1.0 {
+        return Ok(None);
+    }
+    let a = alpha as f32;
+    let mut out = try_vec(core.len(), 0f32)?;
+    for (o, &c) in out.iter_mut().zip(core) {
+        *o = c * a;
+    }
+    Ok(Some(out))
+}
+
+/// Puts edges built over `scaled` core distances back to the library's scale. An edge its core distances
+/// decided gets that core distance exactly, so ties with core distances survive the scaling.
+pub(crate) fn unscale(edges: &mut [Edge], core: &[f32], scaled: &[f32], alpha: f64) {
+    let a = alpha as f32;
+    for e in edges.iter_mut() {
+        let (ia, ib) = (e.a as usize, e.b as usize);
+        let c = core[ia].max(core[ib]);
+        e.w = if e.w <= scaled[ia].max(scaled[ib]) { c } else { (e.w / a).max(c) };
+    }
+}
+
+/// How clusters are chosen from the condensed tree: the selection options of the `hdbscan` library (0.8),
+/// with its semantics (the fields are documented on [`super::HdbscanParams`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Select {
+    pub min_cluster_size: usize,
+    pub selection: Selection,
+    /// Largest cluster excess of mass may keep, by weight at birth; `u64::MAX` for no limit.
+    pub max_cluster_size: u64,
+    /// `cluster_selection_epsilon`, a distance; 0 for none.
+    pub epsilon: f64,
+    /// `cluster_selection_epsilon_max`, a distance; infinite for none.
+    pub epsilon_max: f64,
+    pub allow_single_cluster: bool,
+}
+
+impl Select {
+    /// The library's defaults for everything but the size and the rule.
+    pub(crate) fn new(min_cluster_size: usize, selection: Selection) -> Self {
+        Select {
+            min_cluster_size,
+            selection,
+            max_cluster_size: u64::MAX,
+            epsilon: 0.0,
+            epsilon_max: f64::INFINITY,
+            allow_single_cluster: false,
+        }
+    }
+}
+
+/// The distance at which cluster `c` was born (the library's `node_eps`); for the root, which has no birth
+/// row, the largest distance in the tree, as the library sets it with `allow_single_cluster`.
+fn birth_eps(t: &Condensed, c: usize) -> f64 {
+    if c == 0 { 1.0 / t.floor } else { 1.0 / t.birth[c] }
+}
+
+/// Clusters chosen by selection and, per cluster, the stability the library reports for it (excess of mass
+/// replaces a cluster's stability by its children's sum when it passes them over).
+fn select(t: &Condensed, s: &Select) -> (Vec<bool>, Vec<f64>) {
     let k = t.parent.len();
     let mut selected = vec![false; k];
-    match selection {
+    let mut stab = t.stability.clone();
+    // The library sizes the root, which has no birth row, by the sum of its child clusters.
+    let root_size: u64 = (1..k).filter(|&c| t.parent[c] == 0).map(|c| t.size[c]).sum();
+    let size = |c: usize| if c == 0 { root_size } else { t.size[c] };
+    match s.selection {
         Selection::Leaf => {
-            for c in 1..k {
-                selected[c] = !t.has_child[c];
+            // Max cluster size and epsilon max do not apply to leaves, as in the library.
+            let leaves: Vec<usize> = (1..k).filter(|&c| !t.has_child[c]).collect();
+            if s.epsilon != 0.0 {
+                selected = epsilon_search(t, &leaves, s);
+            } else {
+                for c in leaves {
+                    selected[c] = true;
+                }
             }
         }
         Selection::ExcessOfMass => {
-            // A cluster is chosen over its children unless their summed (already resolved) stability is
-            // strictly larger, as in scikit-learn; a chosen cluster hides every descendant.
-            let mut stab = t.stability.clone();
+            // From the leaves up (ids are a topological order): a cluster is chosen over its children unless
+            // their summed (already resolved) stability is strictly larger, it is heavier than
+            // `max_cluster_size`, or it split off above `epsilon_max`; a chosen cluster hides every
+            // descendant. The root takes part only with `allow_single_cluster`.
             let mut child_sum = vec![0f64; k];
             let mut chose = vec![false; k];
-            for c in (1..k).rev() {
-                if child_sum[c] > stab[c] {
+            let lo = usize::from(!s.allow_single_cluster);
+            for c in (lo..k).rev() {
+                if child_sum[c] > stab[c] || size(c) > s.max_cluster_size || birth_eps(t, c) > s.epsilon_max {
                     stab[c] = child_sum[c];
                 } else {
                     chose[c] = true;
                 }
-                child_sum[t.parent[c] as usize] += stab[c];
+                if c > 0 {
+                    child_sum[t.parent[c] as usize] += stab[c];
+                }
             }
             let mut hidden = vec![false; k];
+            selected[0] = chose[0];
             for c in 1..k {
                 let p = t.parent[c] as usize;
-                hidden[c] = hidden[p] || (p != 0 && chose[p]);
+                hidden[c] = hidden[p] || chose[p];
                 selected[c] = chose[c] && !hidden[c];
+            }
+            if s.epsilon != 0.0 && k > 1 && !selected[0] {
+                let chosen: Vec<usize> = (1..k).filter(|&c| selected[c]).collect();
+                selected = epsilon_search(t, &chosen, s);
             }
         }
     }
-    selected
+    (selected, stab)
+}
+
+/// The library's epsilon search over `chosen` clusters (ascending ids): a cluster born below `epsilon` is
+/// replaced by its nearest ancestor born above it; a child of the root stays itself, or becomes the root with
+/// `allow_single_cluster`. Clusters under a replacement are not searched again; one born at `epsilon` or
+/// above stays.
+fn epsilon_search(t: &Condensed, chosen: &[usize], s: &Select) -> Vec<bool> {
+    let k = t.parent.len();
+    let mut out = vec![false; k];
+    let mut done = vec![false; k];
+    let mut kids: Vec<Vec<u32>> = Vec::new();
+    for &leaf in chosen {
+        if birth_eps(t, leaf) >= s.epsilon {
+            out[leaf] = true;
+            continue;
+        }
+        if done[leaf] {
+            continue;
+        }
+        let mut x = leaf;
+        let top = loop {
+            let p = t.parent[x] as usize;
+            if p == 0 {
+                break if s.allow_single_cluster { 0 } else { x };
+            }
+            if birth_eps(t, p) > s.epsilon {
+                break p;
+            }
+            x = p;
+        };
+        out[top] = true;
+        if kids.is_empty() {
+            kids = vec![Vec::new(); k];
+            for c in 1..k {
+                kids[t.parent[c] as usize].push(c as u32);
+            }
+        }
+        let mut stack: Vec<u32> = kids[top].clone();
+        while let Some(y) = stack.pop() {
+            done[y as usize] = true;
+            stack.extend_from_slice(&kids[y as usize]);
+        }
+    }
+    out
 }
 
 /// Clusters of `weights.len()` nodes from `edges`. `core` is each node's core distance (it bounds every
@@ -341,10 +480,10 @@ pub(crate) fn clusters_from_edges(
     weights: &[u32],
     core: &[f32],
     mut edges: Vec<Edge>,
-    min_cluster_size: usize,
-    selection: Selection,
+    sel: &Select,
     c: &Control,
 ) -> Result<NodeClusters> {
+    let min_cluster_size = sel.min_cluster_size;
     let n = weights.len();
     if core.len() != n {
         return Err(Error::LengthMismatch { expected: n, got: core.len() });
@@ -367,7 +506,7 @@ pub(crate) fn clusters_from_edges(
     drop(edges);
     tracker.step(1)?;
     let t = condense(&h, core, min_cluster_size as u64)?;
-    let selected = select(&t, selection);
+    let (selected, stab) = select(&t, sel);
     let k = t.parent.len();
     // Each cluster's nearest selected ancestor (itself included), as a compact id.
     let mut label_of = vec![NONE; k];
@@ -389,14 +528,24 @@ pub(crate) fn clusters_from_edges(
         if s == NONE {
             continue;
         }
+        let lam = t.point_lambda[i];
+        if s == 0 {
+            // The root as the one cluster (`allow_single_cluster`): as in the library, it keeps only the rows
+            // that left at its densest level, or at `epsilon` or denser when that is set; with other clusters
+            // beside it, its own rows are noise.
+            let keep = n_sel == 1 && if sel.epsilon != 0.0 { lam >= 1.0 / sel.epsilon } else { lam >= t.top[0] };
+            if !keep {
+                continue;
+            }
+        }
         labels[i] = Some(compact[s as usize]);
-        let (lam, death) = (t.point_lambda[i], t.death[s as usize]);
+        let death = t.death[s as usize];
         strength[i] = if lam.is_infinite() || death <= 0.0 { 1.0 } else { (lam.min(death) / death) as f32 };
     }
     let max_lambda = t.death.iter().fold(0f64, |a, &b| a.max(b));
     let mut persistence = Vec::with_capacity(n_sel as usize);
     for cl in (0..k).filter(|&cl| selected[cl]) {
-        let s = t.stability[cl];
+        let s = stab[cl];
         let denom = t.size[cl] as f64 * max_lambda;
         persistence.push(if s.is_infinite() || denom <= 0.0 { 1.0 } else { (s / denom).clamp(0.0, 1.0) as f32 });
     }

@@ -11,6 +11,11 @@
 //! `public keywords <run_dir> <prefix>`         c-TF-IDF keywords of a run's saved labels
 //! `public tree <data.f32> <run_dir> <sizes>`   the topic tree of a run's saved clusters, cut at `sizes`
 //! `public plan <rows> <dim> [fit_cap]`         the plan for this machine, without data
+//! `public select <layout5.f32> <out> <guards>`  this crate's HDBSCAN on a saved 5-D layout once per guard
+//!                                              against a giant cluster (S21): comma-separated `off`, `sX`
+//!                                              (max_cluster_size X of the rows), `eY` (cluster_selection_
+//!                                              epsilon Y), `mY` (epsilon max Y), joined by `+`; labels to
+//!                                              `<out>/labels_<guard>.i32`, one JSON line per guard
 //!
 //! Options: `--reduce 512|256|...|int8` (Matryoshka truncation, renormalised, or the int8 working copy),
 //! `--seed S` (default 1), `--mcs N` and `--min-samples N` (default: `HdbscanParams::default()`, ruling
@@ -187,6 +192,7 @@ struct Opts {
     code_dims: Option<usize>,
     large_epochs: Option<usize>,
     space_epochs: Option<usize>,
+    max_share: Option<Option<f64>>,
 }
 
 fn opts(a: &[String]) -> Opts {
@@ -222,6 +228,7 @@ fn opts(a: &[String]) -> Opts {
         code_dims: get("--code-dims").map(|s| s.parse().unwrap()),
         large_epochs: get("--large-epochs").map(|s| s.parse().unwrap()),
         space_epochs: get("--space-epochs").map(|s| s.parse().unwrap()),
+        max_share: get("--max-share").map(|s| if s == "off" { None } else { Some(s.parse().unwrap()) }),
     }
 }
 
@@ -392,6 +399,10 @@ fn map(path: &str, out: &str, o: &Opts) {
         skip_map: o.skip_map,
         ..TopicMapParams::preset(o.quality)
     };
+    if let Some(share) = o.max_share {
+        p.max_cluster_share = share;
+    }
+    println!("max_cluster_share {:?}", p.max_cluster_share);
     if let Some(e) = o.large_epochs {
         p.map.large_epochs = e;
         if let ClusterSpace::Layout(l) = &mut p.cluster_space {
@@ -720,6 +731,56 @@ fn compare_files(a: &str, b: &str) {
     );
 }
 
+/// One guard of `select`: `off`, or `sX`, `eY`, `mY` joined by `+`, applied to `hp` for `rows` rows.
+fn guard(spec: &str, hp: &HdbscanParams, rows: usize) -> HdbscanParams {
+    let mut p = hp.clone();
+    for part in spec.split('+').filter(|x| *x != "off") {
+        let (k, v) = part.split_at(1);
+        let v: f64 = v.parse().unwrap_or_else(|_| panic!("guard {part}"));
+        match k {
+            "s" => p.max_cluster_size = Some(((rows as f64 * v).ceil() as usize).max(1)),
+            "e" => p.cluster_selection_epsilon = v,
+            "m" => p.cluster_selection_epsilon_max = v,
+            _ => panic!("guard {part}: s, e or m"),
+        }
+    }
+    p
+}
+
+fn select(path: &str, out: &str, guards: &str, o: &Opts) {
+    let (data, n, d) = read_f32(path);
+    let v = Vectors::new(&data, d, Metric::Euclidean).unwrap();
+    let rows = v.weights().iter().map(|&w| w as usize).sum::<usize>();
+    let hp = hdbscan_params(o);
+    let (mcs, ms) = resolved(&hp, rows);
+    println!("select on {path}: {n} x {d}, {rows} rows clustered; min_cluster_size {mcs}, min_samples {ms}");
+    std::fs::create_dir_all(out).unwrap();
+    let c = Control { seed: o.seed, ..Default::default() };
+    for spec in guards.split(',') {
+        let p = guard(spec, &hp, rows);
+        let t = Instant::now();
+        let cl = hdbscan(&v, &p, &c).unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        let l = &cl.labels;
+        let largest = (0..l.n_clusters()).map(|k| l.members(k as u32).len()).max().unwrap_or(0);
+        println!(
+            "{{\"layout\":{},\"guard\":{},\"max_cluster_size\":{},\"epsilon\":{},\"clusters\":{},\"noise_share\":{:.4},\"largest_share\":{:.4},\"seconds\":{secs:.2}}}",
+            json_str(path),
+            json_str(spec),
+            p.max_cluster_size.map_or("null".into(), |m| m.to_string()),
+            p.cluster_selection_epsilon,
+            l.n_clusters(),
+            l.noise().len() as f64 / n as f64,
+            largest as f64 / n as f64
+        );
+        write_file(
+            &format!("{out}/labels_{spec}.i32"),
+            &format!("i32 {n} 1\n"),
+            (0..n).map(|i| label_code(l.get(i)).to_le_bytes()),
+        );
+    }
+}
+
 fn plan_only(n: usize, d: usize, o: &Opts) {
     let m = machine();
     println!(
@@ -755,6 +816,7 @@ fn main() {
         Some("tree") => tree_levels(&a[1], &a[2], &a[3]),
         Some("keywords") => write_keywords(&a[2], &read_labels(&format!("{}/labels.i32", a[1])), &a[1]),
         Some("plan") => plan_only(a[1].parse().unwrap(), a[2].parse().unwrap(), &o),
-        _ => println!("usage: map | graph | compare | keywords | tree | plan (see the file's header)"),
+        Some("select") => select(&a[1], &a[2], &a[3], &o),
+        _ => println!("usage: map | graph | compare | keywords | tree | plan | select (see the file's header)"),
     }
 }

@@ -78,6 +78,10 @@ pub struct TopicMapParams<'g> {
     /// HDBSCAN. Its `path` comes from the plan (rule 7). Unset `min_cluster_size` and `min_samples` scale
     /// with the fitted rows (ruling R12, [`HdbscanParams::resolve`]); values you set are used as they are.
     pub hdbscan: HdbscanParams,
+    /// The guard against one cluster taking most of the rows (ruling R21): when `hdbscan.max_cluster_size`
+    /// is unset, it becomes this share of the clustered rows (their total weight), rounded up. `None`
+    /// turns the guard off.
+    pub max_cluster_share: Option<f64>,
     /// Node counts of the tree levels above the clusters, most first.
     pub level_sizes: Vec<usize>,
     /// Representatives per cluster.
@@ -128,6 +132,7 @@ impl TopicMapParams<'_> {
             skip_map: false,
             cluster_space: ClusterSpace::preset(q),
             hdbscan: HdbscanParams::default(),
+            max_cluster_share: MAX_CLUSTER_SHARE,
             level_sizes: vec![50, 10],
             representatives: RepresentativeParams::default(),
             place: PlaceParams::default(),
@@ -243,6 +248,9 @@ fn validate(v: &Vectors, p: &TopicMapParams) -> Result<()> {
     }
     if p.hdbscan.min_samples == Some(0) {
         return invalid("hdbscan.min_samples", "must be at least 1");
+    }
+    if p.max_cluster_share.is_some_and(|s| !(s > 0.0 && s <= 1.0)) {
+        return invalid("max_cluster_share", "must be in (0, 1]");
     }
     for (i, &s) in p.level_sizes.iter().enumerate() {
         if s == 0 || (i > 0 && s >= p.level_sizes[i - 1]) {
@@ -534,6 +542,9 @@ fn fit(fv: &Vectors, input_dim: usize, plan: &Plan, p: &TopicMapParams, c: &Cont
     Ok(Fit { model, map, clustering, tree, representatives: reps })
 }
 
+/// Default [`TopicMapParams::max_cluster_share`] in every preset (ruling R21).
+pub(crate) const MAX_CLUSTER_SHARE: Option<f64> = None;
+
 /// HDBSCAN on the clustering space: the one call of [`hdbscan`] in the pipeline.
 fn cluster(
     fv: &Vectors,
@@ -553,7 +564,12 @@ fn cluster(
         }
     };
     let points = space.as_vectors()?;
-    let hp = HdbscanParams { path: plan.hdbscan, exact_below: p.hints.limits.hdbscan_exact_below, ..p.hdbscan.clone() };
+    let mut hp =
+        HdbscanParams { path: plan.hdbscan, exact_below: p.hints.limits.hdbscan_exact_below, ..p.hdbscan.clone() };
+    if let (None, Some(share)) = (hp.max_cluster_size, p.max_cluster_share) {
+        let rows: u64 = points.weights().iter().map(|&w| u64::from(w)).sum();
+        hp.max_cluster_size = Some(((rows as f64 * share).ceil() as usize).max(1));
+    }
     match hdbscan(&points, &hp, c) {
         // Too little weight for `min_samples` or `min_cluster_size`: no cluster can form.
         Err(Error::TooFewPoints { .. }) => {
