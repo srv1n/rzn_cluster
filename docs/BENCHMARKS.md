@@ -578,6 +578,151 @@ input and (rows 3 and 4) above the 2.05 GB 512-value copy the run keeps beside t
   save 10 to 13 s of kNN over row 2 for a quarter fewer true neighbours. Row 5 needed one new setting
   (`KnnParams::code_dims`).
 
+## S21: a guard against one cluster taking the rows (`max_cluster_size`)
+
+R19a found that excess of mass can keep one cluster for nearly all rows: on arXiv 200k the condensed tree's
+root first splits into a 191-row island and the other 199,809 rows, and when that large child's own stability
+beats the best selection inside it, the whole set stays one cluster (2 clusters, no noise). The `hdbscan`
+library does the same on the same layouts. Ruling R21 asked for the library's selection options (now in
+`HdbscanParams`, `docs/ALGORITHMS.md` part 7) and a default guard in `topic_map`; R22 says to choose it by how
+useful the clusters are. Candidates: `max_cluster_size` as a share of the clustered rows (5, 10, 20 and 30% everywhere; 3% on the
+parenting set; 15, 25, 40 and 50% on the collapsed and the smallest layouts), `cluster_selection_epsilon` (0.1
+and 0.2, distances in the 5-D clustering space, where the median distance to the 10th neighbour is about 0.1),
+and 10% with epsilon 0.1 (not shown: the same as epsilon 0.1 except where it ended a collapse).
+
+**Method.** The guard only changes HDBSCAN, so each run builds the clustering space once, the way `topic_map`
+builds it (`public graph --layout5`: the preset's kNN graph and 5-D layout, `min_dist` 0, at the run's seed),
+and clusters it once per candidate (`public select`, HDBSCAN at the defaults of ruling R12: `min_cluster_size`
+67 at 200k, 100 at 1M, 54 at 163k; `min_samples` 10). Seed agreement is the mean ARI over every pair of a
+group's seeds, on all rows with noise as one class and on rows clustered in both; arXiv adds ARI and NMI
+against each paper's first category on its clustered rows (`benches/public/score.py labels`). The x86 box of
+the sections above (8 cores), 11 Dec 2026, code at branch `clu-s21`; the parenting set on the M1 Pro (4 threads,
+`nice 19`). The guard is then confirmed through `topic_map` end to end (`public map --max-share`).
+
+Columns: clusters, noise and the largest cluster's share of all rows are ranges over the group's seeds;
+"Collapsed" counts runs with 2 clusters or fewer; seed ARI is the mean over the seed pairs; category ARI and NMI
+are means over the runs. Shares are of the clustered rows (`max_cluster_size` = share x rows, rounded up).
+
+### arXiv 200k (seeds 1, 2, 3 per row; the epoch rows are `Draft` with its clustering space cut to that count)
+
+| Runs | Guard | Clusters | Noise | Largest | Collapsed | Seed ARI all | Seed ARI clustered | Category ARI | Category NMI |
+|---|---|---|---|---|---|---|---|---|---|
+| Draft, 80 epochs | off | 2 to 278 | 0.0 to 56.2% | 4.3 to 99.9% | 1 of 3 | 0.188 | 0.321 | 0.272 | 0.416 |
+| Draft, 80 epochs | 5% | 262 to 278 | 54.7 to 56.2% | 3.4 to 4.5% | 0 of 3 | 0.543 | 0.813 | 0.370 | 0.624 |
+| Draft, 80 epochs | 10 to 30% | 237 to 278 | 50.8 to 56.2% | 4.3 to 9.1% | 0 of 3 | 0.495 | 0.681 | 0.345 | 0.619 |
+| Draft, 80 epochs | epsilon 0.1 | 2 to 263 | 0.0 to 54.8% | 4.3 to 99.9% | 1 of 3 | 0.194 | 0.321 | 0.273 | 0.418 |
+| Draft, 80 epochs | epsilon 0.2 | 2 to 48 | 0.0 to 21.3% | 49.5 to 99.9% | 1 of 3 | 0.105 | 0.076 | 0.012 | 0.117 |
+| Draft, 100 epochs | off | 259 to 284 | 52.3 to 55.6% | 1.6 to 6.7% | 0 of 3 | 0.540 | 0.694 | 0.336 | 0.620 |
+| Draft, 100 epochs | 5% | 277 to 284 | 55.1 to 55.6% | 1.6 to 4.1% | 0 of 3 | 0.560 | 0.791 | 0.314 | 0.620 |
+| Draft, 100 epochs | 10 to 30% | 259 to 284 | 52.3 to 55.6% | 1.6 to 6.7% | 0 of 3 | 0.540 | 0.694 | 0.336 | 0.620 |
+| Draft, 100 epochs | epsilon 0.1 | 245 to 259 | 50.9 to 53.2% | 2.9 to 6.7% | 0 of 3 | 0.576 | 0.778 | 0.358 | 0.624 |
+| Draft, 100 epochs | epsilon 0.2 | 43 to 44 | 18.1 to 18.6% | 52.2 to 76.8% | 0 of 3 | 0.443 | 0.427 | 0.021 | 0.195 |
+| Draft, 125 epochs | off | 2 to 300 | 0.0 to 54.7% | 1.4 to 99.9% | 1 of 3 | 0.181 | 0.186 | 0.213 | 0.409 |
+| Draft, 125 epochs | 5% | 291 to 302 | 54.1 to 55.4% | 1.4 to 3.5% | 0 of 3 | 0.592 | 0.860 | 0.271 | 0.613 |
+| Draft, 125 epochs | 10 to 30% | 271 to 302 | 51.1 to 55.4% | 1.4 to 6.7% | 0 of 3 | 0.565 | 0.707 | 0.305 | 0.613 |
+| Draft, 125 epochs | epsilon 0.1 | 2 to 262 | 0.0 to 51.4% | 3.1 to 99.9% | 1 of 3 | 0.196 | 0.239 | 0.235 | 0.412 |
+| Draft, 125 epochs | epsilon 0.2 | 2 to 39 | 0.0 to 16.3% | 80.0 to 99.9% | 1 of 3 | 0.217 | 0.328 | 0.001 | 0.036 |
+| Draft (200 epochs) | off | 303 to 319 | 52.0 to 54.2% | 1.5 to 1.7% | 0 of 3 | 0.593 | 0.925 | 0.257 | 0.608 |
+| Draft (200 epochs) | 5% | 303 to 319 | 52.0 to 54.2% | 1.5 to 1.7% | 0 of 3 | 0.593 | 0.925 | 0.257 | 0.608 |
+| Draft (200 epochs) | 10 to 30% | 303 to 319 | 52.0 to 54.2% | 1.5 to 1.7% | 0 of 3 | 0.593 | 0.925 | 0.257 | 0.608 |
+| Draft (200 epochs) | epsilon 0.1 | 236 to 240 | 46.7 to 48.0% | 3.4 to 4.9% | 0 of 3 | 0.617 | 0.860 | 0.332 | 0.611 |
+| Draft (200 epochs) | epsilon 0.2 | 32 to 35 | 11.9 to 13.0% | 62.4 to 84.4% | 0 of 3 | 0.395 | 0.339 | 0.009 | 0.110 |
+| Standard | off | 274 to 305 | 52.1 to 56.8% | 1.5 to 7.0% | 0 of 3 | 0.622 | 0.736 | 0.305 | 0.616 |
+| Standard | 5% | 292 to 305 | 55.2 to 56.8% | 1.5 to 1.5% | 0 of 3 | 0.658 | 0.931 | 0.267 | 0.616 |
+| Standard | 10 to 30% | 274 to 305 | 52.1 to 56.8% | 1.5 to 7.0% | 0 of 3 | 0.622 | 0.736 | 0.305 | 0.616 |
+| Standard | epsilon 0.1 | 221 to 241 | 46.8 to 49.4% | 3.4 to 7.0% | 0 of 3 | 0.666 | 0.777 | 0.348 | 0.618 |
+| Standard | epsilon 0.2 | 25 to 28 | 11.9 to 13.4% | 83.8 to 85.5% | 0 of 3 | 0.713 | 0.948 | 0.001 | 0.040 |
+| Thorough | off | 280 to 296 | 52.7 to 56.4% | 1.5 to 7.0% | 0 of 3 | 0.679 | 0.766 | 0.314 | 0.620 |
+| Thorough | 5% | 294 to 300 | 55.5 to 56.4% | 1.5 to 1.6% | 0 of 3 | 0.717 | 0.955 | 0.276 | 0.620 |
+| Thorough | 10 to 30% | 280 to 296 | 52.7 to 56.4% | 1.5 to 7.0% | 0 of 3 | 0.679 | 0.766 | 0.314 | 0.620 |
+| Thorough | epsilon 0.1 | 222 to 229 | 48.4 to 50.2% | 3.2 to 7.0% | 0 of 3 | 0.706 | 0.844 | 0.354 | 0.623 |
+| Thorough | epsilon 0.2 | 24 to 31 | 13.3 to 13.5% | 83.6 to 83.9% | 0 of 3 | 0.797 | 0.912 | 0.001 | 0.041 |
+
+"10 to 30%" is one row because 10, 20 and 30% gave identical labels on every run; 15, 25, 40 and 50% gave the
+same clusters again on the two collapsed layouts (80 epochs seed 1: 237 clusters, largest 9.1%; 125 epochs
+seed 3: 302 clusters, largest 1.6%).
+
+- **Any share cap from 5 to 50% ends the collapse**, at every seed and epoch count tried: the 2-cluster runs (80
+  epochs seed 1, 125 epochs seed 3) become 237 and 302 clusters with ordinary noise (51 and 55%) and category
+  NMI 0.61, like the runs that never collapsed. Epsilon does not: it only merges clusters upward, so both
+  collapsed runs stay collapsed at 0.1 and 0.2.
+- **5% also removes a partial flip** that 10 to 50% keep. Five of the sixteen 200k runs that did not collapse
+  keep one cluster of 5.6 to 7.0% of the rows (about 14,000 papers, 55% `hep-ph`, 16% `nucl-th`, 11% `hep-ex`);
+  the other runs, and the 5% cap, split the same rows into about 20 clusters (nuclear theory, detectors, several
+  `hep-ph` subjects) with 45% of them noise. Agreement between seeds rises (rows clustered in both: `Standard`
+  0.736 to 0.931, `Thorough` 0.766 to 0.955) and category NMI is unchanged (0.616, 0.620); category ARI falls
+  (0.305 to 0.267, 0.314 to 0.276) because ARI favours one large cluster where one large category (`hep-ph`,
+  5.5% of rows) exists, and noise rises by about 3 points in those runs.
+- **Epsilon trades clusters for noise and does not carry across sets.** 0.1 cut about a fifth of arXiv's
+  clusters and half of DBpedia's (below), with more agreement between seeds on all rows and less on clustered
+  rows; 0.2 left one cluster with 50 to 85% of the rows everywhere.
+
+### DBpedia 1M (seeds 1 and 2)
+
+| Runs | Guard | Clusters | Noise | Largest | Collapsed | Seed ARI all | Seed ARI clustered |
+|---|---|---|---|---|---|---|---|
+| DBpedia, Draft | off; 5, 10, 20% (same) | 1043 to 1058 | 44.1 to 44.5% | 1.5 to 1.6% | 0 of 2 | 0.599 | 0.955 |
+| DBpedia, Draft | epsilon 0.1 | 502 to 513 | 21.8 to 22.7% | 9.8 to 10.1% | 0 of 2 | 0.637 | 0.892 |
+| DBpedia, Draft | epsilon 0.2 | 213 | 5.4 to 5.6% | 63.0 to 63.3% | 0 of 2 | 0.849 | 0.915 |
+| DBpedia, Standard | off; 5, 10, 20% (same) | 1014 to 1023 | 45.2 to 45.5% | 1.5 to 1.6% | 0 of 2 | 0.658 | 0.970 |
+| DBpedia, Standard | epsilon 0.1 | 514 to 515 | 24.0 to 24.3% | 8.7 to 9.1% | 0 of 2 | 0.681 | 0.894 |
+| DBpedia, Standard | epsilon 0.2 | 203 to 207 | 5.8 to 5.9% | 63.7 to 63.9% | 0 of 2 | 0.915 | 0.977 |
+| DBpedia, Thorough | off; 5, 10, 20% (same) | 1023 to 1032 | 46.7 to 47.1% | 0.9 to 1.8% | 0 of 2 | 0.668 | 0.934 |
+| DBpedia, Thorough | epsilon 0.1 | 523 to 531 | 25.2 to 25.9% | 9.3 to 10.7% | 0 of 2 | 0.699 | 0.806 |
+| DBpedia, Thorough | epsilon 0.2 | 222 | 6.4 to 6.4% | 63.2 to 63.4% | 0 of 2 | 0.929 | 0.979 |
+
+No cap from 5 to 20% changed a label: the largest cluster is 0.9 to 1.8% of the rows.
+
+### Parenting questions, 163k (private; EmbeddingGemma 2; M1 Pro)
+
+| Runs | Guard | Clusters | Noise | Largest | Collapsed | Seed ARI all | Seed ARI clustered |
+|---|---|---|---|---|---|---|---|
+| Parenting, Draft | off; 5, 10, 20% (same) | 468 to 486 | 27.0 to 28.2% | 3.3 to 3.4% | 0 of 3 | 0.556 | 0.923 |
+| Parenting, Draft | 3% | 479 to 494 | 28.2 to 29.3% | 2.1 to 2.2% | 0 of 3 | 0.545 | 0.905 |
+| Parenting, Draft | epsilon 0.1 | 406 to 429 | 23.3 to 24.1% | 3.3 to 3.4% | 0 of 3 | 0.610 | 0.939 |
+| Parenting, Standard | off; 5, 10, 20% (same) | 459 to 472 | 27.2 to 27.5% | 3.3 to 3.4% | 0 of 2 | 0.638 | 0.946 |
+| Parenting, Standard | 3% | 469 to 482 | 28.5 to 28.9% | 2.1 to 2.4% | 0 of 2 | 0.631 | 0.934 |
+| Parenting, Thorough | off; 5, 10, 20% (same) | 476 to 489 | 28.9 to 29.7% | 3.4 to 3.4% | 0 of 2 | 0.701 | 0.971 |
+| Parenting, Thorough | 3% | 483 to 498 | 30.0 to 31.0% | 2.0 to 2.1% | 0 of 2 | 0.689 | 0.961 |
+
+5 to 20% changed nothing (the largest cluster, 3.4%, is the same in every seed). 3% splits it and costs 1 to 2
+points of agreement between seeds and 1 point of noise.
+
+### Small sets: arXiv samples of 20,000 and 5,000 rows (seed 18 samples, `Draft`, seeds 1 to 3)
+
+At these sizes `min_cluster_size` is 10 (ruling R12), so clusters are small and a share cap bites earlier.
+
+| Runs | Guard | Clusters | Noise | Largest | Collapsed | Seed ARI all | Seed ARI clustered | Category ARI | Category NMI |
+|---|---|---|---|---|---|---|---|---|---|
+| arXiv 20k, Draft | off; 10, 20, 30% (same) | 188 to 192 | 47.8 to 50.9% | 2.3 to 6.7% | 0 of 3 | 0.551 | 0.797 | 0.240 | 0.623 |
+| arXiv 20k, Draft | 5% | 188 to 194 | 49.9 to 50.9% | 2.1 to 2.4% | 0 of 3 | 0.579 | 0.866 | 0.262 | 0.627 |
+| arXiv 5k, Draft | off; 15 to 50% (same) | 54 to 61 | 37.9 to 39.6% | 12.4% | 0 of 3 | 0.676 | 0.980 | 0.281 | 0.629 |
+| arXiv 5k, Draft | 10% | 64 to 71 | 43.2 to 45.7% | 5.8 to 6.3% | 0 of 3 | 0.619 | 0.935 | 0.279 | 0.634 |
+| arXiv 5k, Draft | 5% | 67 to 77 | 47.3 to 49.8% | 2.6 to 4.5% | 0 of 3 | 0.600 | 0.883 | 0.266 | 0.641 |
+
+At 5,000 rows every seed keeps one cluster of 12.4% of the rows (seed agreement on clustered rows 0.98). A 5%
+or 10% cap breaks it up: 6 to 10 more points of noise and less agreement between seeds (0.935, 0.883), for a
+small NMI gain. At 20,000 rows 5% again removes a cluster that only one seed keeps (6.7%).
+
+### The default: 20% (`TopicMapParams::max_cluster_share`, every preset)
+
+Judged by ruling R22 (agreement with human labels, stability across seeds, no giant cluster, before time):
+
+- every candidate share ends the collapse; epsilon does not, and is a distance that does not transfer;
+- 20% changed no run of DBpedia, the parenting set or the arXiv samples, and changed arXiv 200k only where it
+  had collapsed, so it leaves every healthy run unchanged;
+- 5% would be better on arXiv 200k (no seed-dependent 7% cluster, seed agreement 0.93 to 0.96 on clustered
+  rows) and neutral on DBpedia and the parenting set, but it broke up a cluster that is stable at 5,000 rows,
+  where it added 10 points of noise and lost agreement between seeds; 10% did the same, less. A cap that adapts to
+  n (5% from about 100,000 rows) would take both gains, but one corpus is not enough to fix it; it is left to the
+  owner;
+- 20% is also the share where a cluster stops being a topic on every set here: the largest healthy cluster seen
+  was 12.4% (5k) and 7% (200k).
+
+Commands: `public graph <data> <out> --layout5 --quality <q> --seed <s> [--space-epochs <e>]`, then
+`public select <out>/layout5.f32 <out> off,s0.05,s0.1,s0.2,...` and `score.py labels`; end to end, `public map
+... --max-share <share|off>`. Scripts and logs: `/work/clu-s21-*.sh` and `/work/clu-s21-logs` on the box.
+
 ## Code versions and what was not done
 
 - The S19 section's runs used the descent at `8f86b18` (branch `clu-s19`; the earlier `43c2a78` gives the same

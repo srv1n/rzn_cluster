@@ -3,12 +3,15 @@
 //! combined, under excess of mass and leaf selection. The reference labels are the library's own
 //! `compute_stability` and `get_clusters` on the level-set condensed tree
 //! (`tests/reference/hdbscan/make_selection.py`, which also checks that tree against the library's
-//! `condense_tree` where there are no ties). Labels must match exactly, up to cluster ids.
+//! `condense_tree` where there are no ties). Labels must match exactly, up to cluster ids. Plus `topic_map`'s
+//! guard against one cluster taking most of the rows (`TopicMapParams::max_cluster_share`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
-use common::ids;
-use rzn_cluster::{Control, Error, HdbscanParams, HdbscanPath, Metric, Selection, Vectors, hdbscan};
+use common::{ids, mixture};
+use rzn_cluster::{
+    Control, Error, HdbscanParams, HdbscanPath, Metric, Quality, Selection, TopicMapParams, Vectors, hdbscan, topic_map,
+};
 use std::path::PathBuf;
 
 fn dir() -> PathBuf {
@@ -172,4 +175,37 @@ fn bad_selection_options() {
     assert!(bad(HdbscanParams { alpha: 0.0, ..p.clone() }));
     assert!(bad(HdbscanParams { alpha: f64::INFINITY, ..p.clone() }));
     assert!(hdbscan(&v, &HdbscanParams { cluster_selection_epsilon: 1.0, alpha: 0.5, ..p }, &c).is_ok());
+}
+
+/// `topic_map`'s guard: the same share in every preset, checked, and applied as `max_cluster_size` of the
+/// clustered rows unless that is set. Eight topics of an eighth of the rows each, capped at a tenth: no
+/// cluster keeps more than a tenth.
+#[test]
+fn topic_map_guard() {
+    let share = TopicMapParams::default().max_cluster_share;
+    assert!(share.is_some_and(|s| s > 0.0 && s < 1.0), "{share:?}");
+    for q in [Quality::Draft, Quality::Standard, Quality::Thorough] {
+        assert_eq!(TopicMapParams::preset(q).max_cluster_share, share, "{q:?}");
+    }
+    let (x, _) = mixture(3_000, 16, 8, 0.3, 4);
+    let n = 3_000;
+    let v = Vectors::new(&x, 16, Metric::Euclidean).unwrap();
+    let c = Control { seed: 5, ..Default::default() };
+    let base = TopicMapParams { ram_cap: Some(4 << 30), ..Default::default() };
+    for bad in [0.0, -0.1, 1.5, f64::NAN] {
+        let p = TopicMapParams { max_cluster_share: Some(bad), ..base.clone() };
+        assert!(matches!(topic_map(&v, &p, &c), Err(Error::InvalidParam { .. })), "{bad}");
+    }
+    let largest = |p: &TopicMapParams| {
+        let l = topic_map(&v, p, &c).unwrap().clustering.labels;
+        (0..l.n_clusters()).map(|k| l.members(k as u32).len()).max().unwrap_or(0)
+    };
+    let off = largest(&TopicMapParams { max_cluster_share: None, ..base.clone() });
+    assert!(off > n / 10, "largest {off}");
+    let on = largest(&TopicMapParams { max_cluster_share: Some(0.1), ..base.clone() });
+    assert!(on <= n / 10, "largest {on}");
+    // An explicit max_cluster_size wins over the share.
+    let mut p = TopicMapParams { max_cluster_share: Some(0.1), ..base };
+    p.hdbscan.max_cluster_size = Some(n);
+    assert_eq!(largest(&p), off);
 }

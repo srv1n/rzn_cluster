@@ -97,6 +97,18 @@ them, so watch for rows whose neighbours are at distance 0 after rounding.
   500 clusters there) and 100 from about 300,000. Set it to choose: 10 gives fine topics (BERTopic's default); 25
   gives fewer, more reproducible ones with the least noise; larger values give broad topics.
 - **Excess of mass (default) over leaf.** Leaf gives 25 to 30% more clusters but leaves half the rows as noise.
+- **No cluster takes more than a fifth of the rows** (`TopicMapParams::max_cluster_share`, 0.2 in every preset;
+  ruling R21). Excess of mass can keep one huge cluster when its own stability beats the best split inside it: on
+  200,000 arXiv abstracts some seeds and epoch counts gave 2 clusters for all rows. The cap replaces such a cluster by
+  the best clusters inside it (about 240 to 300 topics there). It changed nothing on DBpedia 1M, on the 163k parenting
+  questions or on arXiv samples of 20k and 5k (`docs/BENCHMARKS.md`, S21). A tighter cap is not the default: 5% also
+  splits a coherent 7% "particle and nuclear physics" cluster that some arXiv seeds keep (more stable across seeds,
+  3 points more noise), but on 5,000 rows it broke up a 12% cluster that every seed keeps. Lower it for finer maps of
+  large corpora, raise it or set `None` when you expect one subject to dominate; `hdbscan.max_cluster_size` sets a
+  fixed row count instead. The `hdbscan` library's other selection options (`cluster_selection_epsilon`,
+  `cluster_selection_epsilon_max`, `allow_single_cluster`, `alpha`) are in `HdbscanParams`, off by default.
+  Epsilon is a distance in the 5-D clustering space and merges fine clusters: 0.1 roughly halved DBpedia's clusters
+  and noise, 0.2 left one cluster with most rows on every set measured, so it does not carry from corpus to corpus.
 - **Reposts and templates.** Heavy repeats are collapsed; with 137 copies of one title the rows still count in cluster
   sizes. A group of identical rows with no other neighbours is not a cluster by itself by default
   (`CoreWeights::OwnOnce`; `All` makes it one).

@@ -79,8 +79,9 @@ pub struct TopicMapParams<'g> {
     /// with the fitted rows (ruling R12, [`HdbscanParams::resolve`]); values you set are used as they are.
     pub hdbscan: HdbscanParams,
     /// The guard against one cluster taking most of the rows (ruling R21): when `hdbscan.max_cluster_size`
-    /// is unset, it becomes this share of the clustered rows (their total weight), rounded up. `None`
-    /// turns the guard off.
+    /// is unset, it becomes this share of the clustered rows (their total weight), rounded up, so excess of
+    /// mass replaces any larger cluster by the best clusters inside it. 0.2 in every preset; `None` turns
+    /// the guard off.
     pub max_cluster_share: Option<f64>,
     /// Node counts of the tree levels above the clusters, most first.
     pub level_sizes: Vec<usize>,
@@ -542,8 +543,12 @@ fn fit(fv: &Vectors, input_dim: usize, plan: &Plan, p: &TopicMapParams, c: &Cont
     Ok(Fit { model, map, clustering, tree, representatives: reps })
 }
 
-/// Default [`TopicMapParams::max_cluster_share`] in every preset (ruling R21).
-pub(crate) const MAX_CLUSTER_SHARE: Option<f64> = None;
+/// Default [`TopicMapParams::max_cluster_share`] in every preset (ruling R21): no cluster above a fifth of the
+/// rows. On arXiv 200k it ends the collapse to 2 clusters (R19a) at every seed and epoch count tried; shares from
+/// 10% to 50% gave the same clusters there, and no run of DBpedia 1M, the 163k parenting questions or arXiv
+/// samples of 20k and 5k changed. 5% also split a 7% cluster that some arXiv seeds keep, but at 5k rows it broke
+/// up a 12% cluster every seed keeps (noise 38 to 49%); 10% did that too (`docs/BENCHMARKS.md`, S21).
+pub(crate) const MAX_CLUSTER_SHARE: Option<f64> = Some(0.2);
 
 /// HDBSCAN on the clustering space: the one call of [`hdbscan`] in the pipeline.
 fn cluster(
