@@ -298,6 +298,11 @@ if __name__ == "__main__":
         topics(a[1], a[2], int(a[3]) if len(a) > 3 else 8)
     elif cmd == "arxiv":
         arxiv(a[1], a[2], a[3] if len(a) > 3 and a[3] != "-" else None, a[4] if len(a) > 4 else "tree.i32")
+    elif cmd == "labels":
+        # labels <meta.tsv> <rows.npy|-> <labels.i32>...: ARI and NMI of label files against the arXiv categories
+        cat, arch = read_meta(a[1], np.load(a[2]) if a[2] != "-" else None)
+        for f in a[3:]:
+            score_labels(np.asarray(open_raw(f, "<i4"))[:, 0], cat, arch, f)
     elif cmd == "sample":
         sample(a[1], int(a[2]), a[3])
     elif cmd == "pyarxiv":

@@ -77,13 +77,16 @@ pub(crate) fn graph_nodes(
         core
     };
     tracker.step(1)?;
+    // With alpha, every edge is built at alpha times its scale, `max(alpha core, dist)`, and scaled back.
+    let scaled = super::tree::scaled_core(&core, p.alpha)?;
+    let core_e = scaled.as_deref().unwrap_or(&core);
     let edges = {
         let mut edges = Vec::new();
         let total: usize = (0..n).map(|i| g.neighbors(i).len()).sum();
         edges.try_reserve_exact(total).map_err(|_| Error::Alloc { bytes: total.saturating_mul(12) })?;
         for i in 0..n {
             for (&j, &d) in g.neighbors(i).iter().zip(g.distances(i)) {
-                let w = d.max(core[i]).max(core[j as usize]);
+                let w = d.max(core_e[i]).max(core_e[j as usize]);
                 let (a, b) = if (i as u32) < j { (i as u32, j) } else { (j, i as u32) };
                 edges.push(Edge { a, b, w });
             }
@@ -102,14 +105,17 @@ pub(crate) fn graph_nodes(
         x.try_reserve_exact(n.saturating_mul(points.dim()))
             .map_err(|_| Error::Alloc { bytes: n.saturating_mul(points.dim()).saturating_mul(4) })?;
         points.gather_range(0, n, &mut x);
-        let joins = super::join::join_pieces(&x, points.dim(), points.metric(), &core, &forest, c)?;
+        let joins = super::join::join_pieces(&x, points.dim(), points.metric(), core_e, &forest, c)?;
         forest.extend_from_slice(&joins);
+    }
+    if let Some(sc) = &scaled {
+        super::tree::unscale(&mut forest, &core, sc, p.alpha);
     }
     tracker.step(1)?;
     tracker.finish();
     let weight = super::mst::total_weight(&forest);
     tracing::debug!(n, components, weight, "graph spanning forest");
-    let nodes = clusters_from_edges(weights, &core, forest, p.cluster_size(), p.selection, c)?;
+    let nodes = clusters_from_edges(weights, &core, forest, &p.select(), c)?;
     Ok(GraphResult { nodes, weight, components })
 }
 

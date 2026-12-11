@@ -114,6 +114,26 @@ pub struct HdbscanParams {
     /// How duplicate weights count in core distances; [`CoreWeights::OwnOnce`] by default (measured in
     /// `docs/ALGORITHMS.md`, S7).
     pub core_weights: CoreWeights,
+    /// `max_cluster_size` of the `hdbscan` library: excess of mass keeps no cluster heavier than this (its
+    /// weight when it splits off its parent) and takes its children instead. `None` (the default) for no
+    /// limit. Leaf selection ignores it, as the library does. Use it to stop one cluster from swallowing most
+    /// of the rows (ruling R21); [`crate::TopicMapParams::max_cluster_share`] sets it from a share of rows.
+    pub max_cluster_size: Option<usize>,
+    /// `cluster_selection_epsilon` of the library, a distance in the clustering space: a selected cluster
+    /// that split off below it is replaced by its nearest ancestor that split off above it, so nothing
+    /// finer than epsilon is kept (Malzer and Baum 2020). Applies to both rules. 0 (the default) for none.
+    pub cluster_selection_epsilon: f64,
+    /// `cluster_selection_epsilon_max` of the library: excess of mass keeps no cluster that split off above
+    /// this distance. Infinite (the default) for none; at least `cluster_selection_epsilon`.
+    pub cluster_selection_epsilon_max: f64,
+    /// `allow_single_cluster` of the library: the root can be the one cluster selected (it then keeps only
+    /// the rows at its densest level, or those within `cluster_selection_epsilon` when that is set), and
+    /// the epsilon search may climb to it. Off by default.
+    pub allow_single_cluster: bool,
+    /// `alpha` of the library (robust single linkage): mutual reachability is
+    /// `max(core(a), core(b), dist(a, b) / alpha)`, core distances unscaled. 1 (the default) for plain
+    /// HDBSCAN*.
+    pub alpha: f64,
 }
 
 impl Default for HdbscanParams {
@@ -127,6 +147,11 @@ impl Default for HdbscanParams {
             graph_neighbors: None,
             graph_knn: KnnMethod::Auto,
             core_weights: CoreWeights::OwnOnce,
+            max_cluster_size: None,
+            cluster_selection_epsilon: 0.0,
+            cluster_selection_epsilon_max: f64::INFINITY,
+            allow_single_cluster: false,
+            alpha: 1.0,
         }
     }
 }
@@ -164,6 +189,18 @@ impl HdbscanParams {
         self.min_cluster_size.unwrap_or(DEFAULT_SIZE_MIN as usize)
     }
 
+    /// The selection options of resolved parameters.
+    pub(crate) fn select(&self) -> tree::Select {
+        tree::Select {
+            min_cluster_size: self.cluster_size(),
+            selection: self.selection,
+            max_cluster_size: self.max_cluster_size.map_or(u64::MAX, |m| m as u64),
+            epsilon: self.cluster_selection_epsilon,
+            epsilon_max: self.cluster_selection_epsilon_max,
+            allow_single_cluster: self.allow_single_cluster,
+        }
+    }
+
     /// The `(min_cluster_size, min_samples)` used on `rows` rows (the kept rows' total weight): an explicit
     /// value always wins; `min_cluster_size` defaults to `round(rows / 3,000)` clamped to 10..=100, and
     /// `min_samples` to 10 with it, or to an explicit `min_cluster_size` (ruling R12).
@@ -193,6 +230,19 @@ impl HdbscanParams {
 pub(crate) fn check_params(p: &HdbscanParams, weights: &[u32]) -> Result<(usize, usize)> {
     if p.min_cluster_size.is_some_and(|m| m < 2) {
         return invalid("min_cluster_size", "must be at least 2");
+    }
+    if p.max_cluster_size == Some(0) {
+        return invalid("max_cluster_size", "must be at least 1 (None for no limit)");
+    }
+    let eps = p.cluster_selection_epsilon;
+    if !(eps.is_finite() && eps >= 0.0) {
+        return invalid("cluster_selection_epsilon", "must be a finite distance, 0 or more");
+    }
+    if p.cluster_selection_epsilon_max.is_nan() || p.cluster_selection_epsilon_max < eps {
+        return invalid("cluster_selection_epsilon_max", "must be at least cluster_selection_epsilon");
+    }
+    if !(p.alpha.is_finite() && p.alpha > 0.0) {
+        return invalid("alpha", "must be finite and above 0");
     }
     let rows: u64 = weights.iter().map(|&w| u64::from(w)).sum();
     let (min_cluster_size, min_samples) = p.resolve(rows);
@@ -295,13 +345,17 @@ pub(crate) fn exact_nodes(
         let _span = tracing::info_span!("core_distances", n, dim, min_samples).entered();
         mst::core_distances(x, dim, metric, weights, p.core_weights, min_samples, &tracker)?
     };
-    let edges = {
+    let scaled = tree::scaled_core(&core, p.alpha)?;
+    let mut edges = {
         let _span = tracing::info_span!("spanning_tree", n, dim).entered();
-        mst::prim(x, dim, metric, &core, &tracker)?
+        mst::prim(x, dim, metric, scaled.as_deref().unwrap_or(&core), &tracker)?
     };
     tracker.finish();
+    if let Some(sc) = &scaled {
+        tree::unscale(&mut edges, &core, sc, p.alpha);
+    }
     let weight = mst::total_weight(&edges);
-    let nodes = tree::clusters_from_edges(weights, &core, edges, p.cluster_size(), p.selection, c)?;
+    let nodes = tree::clusters_from_edges(weights, &core, edges, &p.select(), c)?;
     Ok((nodes, weight))
 }
 

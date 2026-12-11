@@ -111,7 +111,7 @@ fn exact(v: &Vectors, p: &HdbscanParams) -> Exact {
     let core = mst::core_distances(&x, v.dim(), v.metric(), v.weights(), p.core_weights, ms, &tracker).unwrap();
     let edges = mst::prim(&x, v.dim(), v.metric(), &core, &tracker).unwrap();
     let weight = mst::total_weight(&edges);
-    let nodes = clusters_from_edges(v.weights(), &core, edges, p.cluster_size(), p.selection, &c).unwrap();
+    let nodes = clusters_from_edges(v.weights(), &core, edges, &p.select(), &c).unwrap();
     Exact { nodes, weight }
 }
 
@@ -211,7 +211,7 @@ fn join_experiment() {
             let tracker = c.tracker(crate::control::Stage::SpanningTree, 1);
             let core = mst::core_distances(&xs, d, v.metric(), v.weights(), p.core_weights, ms, &tracker).unwrap();
             let prim = mst::prim(&xs, d, v.metric(), &core, &tracker).unwrap();
-            let ex = clusters_from_edges(v.weights(), &core, prim.clone(), p.cluster_size(), p.selection, &c).unwrap();
+            let ex = clusters_from_edges(v.weights(), &core, prim.clone(), &p.select(), &c).unwrap();
             let (le, _) = Labels::from_nodes(&v, &ex.labels).unwrap();
             let k = neighbors_for(&p, ms, n);
             let g = knn_graph(&v, &KnnParams { k, ..Default::default() }, &c).unwrap();
@@ -223,7 +223,7 @@ fn join_experiment() {
             }
             let (forest, pieces) = kruskal(n, edges.clone()).unwrap();
             let score = |f: Vec<Edge>| {
-                let r = clusters_from_edges(v.weights(), &core, f, p.cluster_size(), p.selection, &c).unwrap();
+                let r = clusters_from_edges(v.weights(), &core, f, &p.select(), &c).unwrap();
                 let (l, _) = Labels::from_nodes(&v, &r.labels).unwrap();
                 (compare(&le, &l).unwrap().ari, l.n_clusters())
             };

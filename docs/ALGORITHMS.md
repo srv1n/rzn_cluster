@@ -343,9 +343,11 @@ fewest epochs that do not collapse, plus at least a quarter) gives 200: 125 coll
 the 7% cluster with both seeds. `Draft`'s clustering space therefore runs `Standard`'s 200, and `Draft` saves
 time only in the kNN step and the 2-D map. The partial flip still happened once at 200 (seed 3 above); how often
 it reaches the 200-epoch runs of every preset is counted in `docs/BENCHMARKS.md` (S20). DBpedia 1M did not
-collapse at any epoch count measured (80, 125, 200). Neither HDBSCAN implementation has a bug here. A guard
-against one cluster taking most of the rows (like `hdbscan`'s `max_cluster_size`) would remove the cliff, but it
-changes the method; it is left to the owner and not part of S20. `tests/presets.rs` runs a 12,000-row synthetic
+collapse at any epoch count measured (80, 125, 200). Neither HDBSCAN implementation has a bug here. S21 (ruling
+R21) added that guard: `topic_map` caps clusters at 50% of the rows (`max_cluster_size`, part 7), which ends the
+collapse at every seed and epoch count tried (80 to 200) and keeps the 7% cluster where a seed finds it
+(`docs/BENCHMARKS.md`, S21). The 200 epochs stay: with the guard, 80 to 125 epochs no longer collapse, but the
+clusters agree less between seeds (0.68 to 0.71 on rows clustered in both, against 0.93 at 200). `tests/presets.rs` runs a 12,000-row synthetic
 set at `Draft`'s settings and checks that it keeps many clusters; it cannot reproduce the arXiv collapse, which
 needed real data.
 
@@ -397,7 +399,8 @@ The exact path (formerly S6):
   library's value plus 1) and defaults to `min_cluster_size` when that is given (ruling R12 sets both defaults
   otherwise; see Parameters); excess of mass keeps a cluster
   unless its children's summed stability is strictly larger; leaf selection takes the leaves of the
-  condensed tree; the root is never selected (no `allow_single_cluster`, no `cluster_selection_epsilon`).
+  condensed tree; the root is selected only with `allow_single_cluster`. The `hdbscan` library's other
+  selection options are ported with its semantics (S21, below).
 - Weights: core distance is the first distance at which the cumulative weight, the node's own included,
   reaches `min_samples`; cluster sizes and stability use weights. A node of weight w stands for w rows at
   mutual-reachability distance equal to its core distance from each other, so it counts as a group of w
@@ -502,6 +505,50 @@ The graph path (formerly S7):
   `min_cluster_size` 10 (k = 20), about 5 s at 25, 14 to 23 s at 50 and 46 to 54 s at 100 (k = 200).
 
 
+#### Selection options of the `hdbscan` library (S21, ruling R21)
+
+`HdbscanParams` has the library's (0.8.44) selection options, with its semantics under both rules; `tree.rs`
+(`select`, `epsilon_search`) follows `get_clusters`, `_epsilon_search_fast` and `do_labelling` in
+`hdbscan/_hdbscan_tree.pyx`:
+
+- **`max_cluster_size`** (`None` = the library's 0, no limit): excess of mass, walking the condensed tree from
+  the leaves up, keeps no cluster whose size at birth exceeds it; such a cluster takes its children's summed
+  stability, as if they had won. Leaf selection ignores it, as the library does. With
+  `allow_single_cluster` the root's size is the sum of its child clusters (the library's rule), not all rows.
+- **`cluster_selection_epsilon`** (0 = none; Malzer and Baum 2020): after either rule, each selected
+  cluster born at a distance below epsilon is replaced by its nearest ancestor born above it; a child of the
+  root stays itself, or becomes the root with `allow_single_cluster`; clusters under a replacement are not
+  searched again. It merges fine clusters; it never splits one.
+- **`cluster_selection_epsilon_max`** (infinite = none; the library's newest option): excess of mass keeps no
+  cluster born above this distance.
+- **`allow_single_cluster`**: the root takes part in excess of mass (its "distance at birth" is the tree's
+  largest distance, as in the library). When the root is the only cluster, it keeps only the rows that left
+  it at its densest level, or at `1 / epsilon` or denser when epsilon is set; beside other clusters its own
+  rows are noise. Both are the library's `do_labelling`.
+- **`alpha`** (robust single linkage, Chaudhuri and Dasgupta 2010): mutual reachability
+  `max(core(a), core(b), d(a, b) / alpha)` with core distances unscaled, as in the library's Prim, Boruvka and
+  generic paths. The crate builds every edge at alpha times that scale, `max(alpha core(a), alpha core(b), d)`
+  (same spanning tree; the exact and graph paths and the cross-piece join unchanged), then scales the tree back;
+  an edge its core distances decided gets the core distance exactly, so ties with core distances survive.
+- Not ported: `match_reference_implementation` and `cluster_selection_persistence` (which simplifies a binary
+  condensed tree; the crate's merges at one distance are multi-way). The library sums children's stability in
+  single precision (`cdef float subtree_stability`); the crate keeps double, so a cluster whose stability
+  equals its children's within about 1e-7 may be decided differently.
+
+**Parity check.** `tests/reference/hdbscan/make_selection.py` builds the condensed tree the crate builds
+(mutual reachability with `min_samples` counting the point, scipy's spanning tree, merges at one distance
+together) in the library's format and runs the library's own `compute_stability` and `get_clusters` on it with
+the options. Where there are no ties (`min_samples` 1) it asserts that this tree equals the library's own
+`condense_tree` of scipy's single linkage, so there the reference is the library end to end. 28 settings per
+fixture (each option alone, the pairs that interact, all together, both rules, alpha 0.7 and 1.5, epsilon and
+the size limit picked from the fixture's own tree so that each one changes the result) on blobs, digits 5-D,
+a giant-child case (8 touching blobs and a far island: excess of mass keeps the large blob whole, 2 clusters,
+96.8% in one, and splits it into 11 at a limit of 20% of rows) and one blob in noise (for
+`allow_single_cluster`): **all 112 runs match the library label for label** on the exact path, and the alpha
+and size-limit runs also on the graph path (`tests/hdbscan_select.rs`). The library run end to end
+(`hdbscan.HDBSCAN(algorithm="generic")` with `min_samples` one lower) differs only by its tie order (ARI 0.83
+to 1.0, recorded in `selection_expected.txt`), as scikit-learn's does above.
+
 #### Duplicate weights in core distances (`CoreWeights`)
 
 S6 left one question open: a node with at least `min_samples` copies has core distance 0, so its cluster has
@@ -532,8 +579,15 @@ the result no longer equals HDBSCAN on the uncollapsed rows; callers who need th
 ### Parameters
 
 `HdbscanParams { min_cluster_size: None, min_samples: None, selection: ExcessOfMass, path: Auto,
-exact_below: 30,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
-core_weights: OwnOnce }`. Unset sizes follow ruling R12 (`HdbscanParams::resolve`): `min_cluster_size` is
+exact_below: 5,000, graph_neighbors: None (2 times min_samples, at least min_samples - 1), graph_knn: Auto,
+core_weights: OwnOnce, max_cluster_size: None, cluster_selection_epsilon: 0, cluster_selection_epsilon_max:
+infinite, allow_single_cluster: false, alpha: 1 }` (the selection options at the library's defaults). `topic_map` sets
+`max_cluster_size` to `TopicMapParams::max_cluster_share` of the clustered rows, 50% in every preset (S21, ruling
+R21): the guard against excess of mass keeping one cluster for nearly all rows (R19a). Measured in
+`docs/BENCHMARKS.md`, S21: every share from 5 to 50% ends arXiv 200k's collapse at every seed and epoch count
+tried, and 20% changed no other run (DBpedia 1M, the parenting set, arXiv samples of 20k and 5k); 20% removed every cluster of the README's three equal groups of 30 rows; 5% and 10%
+broke up a cluster that every seed keeps at 5,000 rows. `cluster_selection_epsilon` cannot be the guard: it
+only merges clusters upward, so a collapsed run stays collapsed. Unset sizes follow ruling R12 (`HdbscanParams::resolve`): `min_cluster_size` is
 `round(n / 3,000)` clamped to 10..=100, n the clustered rows with duplicates counted (10 up to 31,499 rows, 54
 at 162,651, 100 from 298,500), and `min_samples` is 10; an explicit `min_cluster_size` with no `min_samples`
 keeps the library rule (`min_samples` = `min_cluster_size`); an explicit value always wins. In `topic_map` n

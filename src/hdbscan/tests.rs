@@ -3,7 +3,7 @@
 //! do because the input guards always collapse exact duplicates.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::tree::{Edge, clusters_from_edges};
+use super::tree::{Edge, Select, clusters_from_edges};
 use super::*;
 use crate::data::Label;
 use crate::rng::Rng;
@@ -119,14 +119,15 @@ fn hierarchy_independent_of_edge_order_and_tree() {
     let tracker = control.tracker(crate::control::Stage::SpanningTree, 1);
     let core = mst::core_distances(x, d, Metric::Euclidean, &w, CoreWeights::All, 8, &tracker).unwrap();
     let tree_edges = mst::prim(x, d, Metric::Euclidean, &core, &tracker).unwrap();
-    let base = clusters_from_edges(&w, &core, tree_edges.clone(), 8, p.selection, &Control::default()).unwrap();
+    let base =
+        clusters_from_edges(&w, &core, tree_edges.clone(), &Select::new(8, p.selection), &Control::default()).unwrap();
     assert!(base.persistence.len() >= 2);
     let mut rev = tree_edges.clone();
     rev.reverse();
     for e in rev.iter_mut() {
         std::mem::swap(&mut e.a, &mut e.b);
     }
-    assert_eq!(clusters_from_edges(&w, &core, rev, 8, p.selection, &Control::default()).unwrap(), base);
+    assert_eq!(clusters_from_edges(&w, &core, rev, &Select::new(8, p.selection), &Control::default()).unwrap(), base);
     let mut all = Vec::new();
     for a in 0..n {
         for b in (a + 1)..n {
@@ -134,7 +135,7 @@ fn hierarchy_independent_of_edge_order_and_tree() {
             all.push(Edge { a: a as u32, b: b as u32, w: dist.max(core[a]).max(core[b]) });
         }
     }
-    assert_eq!(clusters_from_edges(&w, &core, all, 8, p.selection, &Control::default()).unwrap(), base);
+    assert_eq!(clusters_from_edges(&w, &core, all, &Select::new(8, p.selection), &Control::default()).unwrap(), base);
 }
 
 fn mst_dist(a: &[f32], b: &[f32]) -> f32 {
@@ -154,7 +155,8 @@ fn forest_is_joined_at_infinity() {
     }
     let w = vec![1u32; 11];
     let core = vec![1f32; 11];
-    let r = clusters_from_edges(&w, &core, edges, 5, Selection::ExcessOfMass, &Control::default()).unwrap();
+    let r =
+        clusters_from_edges(&w, &core, edges, &Select::new(5, Selection::ExcessOfMass), &Control::default()).unwrap();
     let l = canonical(r.labels.iter().copied());
     assert_eq!(l, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, u32::MAX]);
     assert_eq!(r.strength[10], 0.0);
@@ -173,12 +175,15 @@ fn weighted_leaf_rules() {
     let mut edges: Vec<Edge> = (1..10).map(|i| Edge { a: i, b: i + 1, w: 1.0 }).collect();
     // Joined above its core distance: the leaf (6 >= 5) and the chain (10) split into two clusters.
     edges.push(Edge { a: 0, b: 1, w: 3.0 });
-    let r = clusters_from_edges(&w, &core, edges.clone(), 5, Selection::ExcessOfMass, &Control::default()).unwrap();
+    let r =
+        clusters_from_edges(&w, &core, edges.clone(), &Select::new(5, Selection::ExcessOfMass), &Control::default())
+            .unwrap();
     assert_eq!(canonical(r.labels.iter().copied()), [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     // Joined at exactly its core distance (3): below that its 6 rows are single rows, so they leave the
     // root as noise there; the chain continues as the root and nothing is selected.
     let mut core2 = core.clone();
     core2[0] = 3.0;
-    let r = clusters_from_edges(&w, &core2, edges, 5, Selection::ExcessOfMass, &Control::default()).unwrap();
+    let r =
+        clusters_from_edges(&w, &core2, edges, &Select::new(5, Selection::ExcessOfMass), &Control::default()).unwrap();
     assert_eq!(canonical(r.labels.iter().copied()), [u32::MAX; 11]);
 }
