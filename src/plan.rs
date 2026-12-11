@@ -240,9 +240,12 @@ pub struct PlanLimits {
     pub bits_min_dim: usize,
     /// Rules 2 and 8: see [`crate::KnnParams::code_dims`] (set by [`crate::topic_map`]).
     pub code_dims: usize,
-    /// Rule 8: layout epochs above 10,000 rows ([`crate::LayoutParams::large_epochs`]; set by
+    /// Rule 8: the map's layout epochs above 10,000 rows ([`crate::LayoutParams::large_epochs`]; set by
     /// [`crate::topic_map`] from the map's). 80 in `Draft`, 200 otherwise.
     pub large_epochs: usize,
+    /// Rule 8: the clustering space's layout epochs above 10,000 rows (set by [`crate::topic_map`] from
+    /// [`crate::ClusterSpace::Layout`]'s; 0 when HDBSCAN runs on the map). 125 in `Draft`, 200 otherwise.
+    pub space_epochs: usize,
     /// Rule 8: layouts run: 2 (the map and the clustering space), 1 when the map is skipped
     /// ([`crate::TopicMapParams::skip_map`]; set by [`crate::topic_map`]).
     pub layouts: usize,
@@ -338,6 +341,7 @@ impl PlanLimits {
             bits_min_dim: kp.bits_min_dim,
             code_dims: kp.code_dims,
             large_epochs: LayoutParams::preset(q).large_epochs,
+            space_epochs: crate::topic_map::space_epochs(q),
             layouts: 2,
             pool_bytes: POOL_BYTES,
             reserve_bytes: 2_000_000_000,
@@ -576,10 +580,14 @@ impl Ctx<'_> {
             };
         }
         // The layouts (map and clustering space), each with its fuzzy graph and start, then its epochs.
-        let epochs = if fit <= 10_000 { 500.0 } else { l.large_epochs as f64 };
-        let layouts = l.layouts as f64;
+        let (map, space) = (l.large_epochs as f64, l.space_epochs as f64);
+        let epochs = match (fit <= 10_000, l.layouts >= 2) {
+            (true, _) => 500.0 * l.layouts as f64,
+            (false, true) => map + space,
+            (false, false) => space,
+        };
         t += 2.0 * f * m * l.layout_value_core_seconds / cores;
-        t += layouts * epochs * f * l.epoch_core_seconds / cores;
+        t += epochs * f * l.epoch_core_seconds / cores;
         t += if fit <= l.hdbscan_exact_below {
             f * f * l.pair_core_seconds / cores
         } else {

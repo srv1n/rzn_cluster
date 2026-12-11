@@ -15,11 +15,11 @@ const K: usize = 15;
 fn presets_fill_their_settings() {
     assert_eq!(Quality::default(), Quality::Draft);
     let expect = [
-        (Quality::Draft, KnnCodes::Bits, 16, 32, 0, 2.0, 80),
-        (Quality::Standard, KnnCodes::Bits, 24, 50, 0, 2.0, 200),
-        (Quality::Thorough, KnnCodes::Int8, 80, 80, 32, 2.0, 200),
+        (Quality::Draft, KnnCodes::Bits, 16, 32, 0, 2.0, 80, 125),
+        (Quality::Standard, KnnCodes::Bits, 24, 50, 0, 2.0, 200, 200),
+        (Quality::Thorough, KnnCodes::Int8, 80, 80, 32, 2.0, 200, 200),
     ];
-    for (q, codes, pool, bits_pool, rerank, cell_factor, epochs) in expect {
+    for (q, codes, pool, bits_pool, rerank, cell_factor, epochs, space) in expect {
         let k = KnnParams::preset(q);
         assert_eq!(
             (k.codes, k.pool, k.bits_pool, k.rerank, k.cell_factor),
@@ -30,14 +30,17 @@ fn presets_fill_their_settings() {
         assert_eq!((l.dim, l.epochs, l.large_epochs), (2, None, epochs), "{q:?}");
         let pl = PlanLimits::preset(q);
         assert_eq!((pl.codes, pl.pool, pl.bits_pool, pl.rerank), (codes, pool, bits_pool, rerank), "{q:?}");
-        assert_eq!((pl.bits_min_dim, pl.code_dims, pl.large_epochs, pl.layouts), (1024, 0, epochs, 2), "{q:?}");
+        assert_eq!(
+            (pl.bits_min_dim, pl.code_dims, pl.large_epochs, pl.space_epochs, pl.layouts),
+            (1024, 0, epochs, space, 2)
+        );
         let t = TopicMapParams::preset(q);
         assert_eq!(t.knn, k);
         assert_eq!(t.map, l);
         assert!(!t.skip_map, "skipping the map is opt-in in every preset (R19)");
         assert_eq!(t.hints.limits, pl);
         match &t.cluster_space {
-            ClusterSpace::Layout(c) => assert_eq!((c.dim, c.min_dist, c.large_epochs), (5, 0.0, epochs)),
+            ClusterSpace::Layout(c) => assert_eq!((c.dim, c.min_dist, c.large_epochs), (5, 0.0, space)),
             ClusterSpace::Map => panic!("{q:?}: the clustering space is a layout of its own"),
         }
     }
@@ -248,4 +251,19 @@ fn skip_map_keeps_the_clusters() {
     // The map is the clustering space: there is nothing to skip to.
     let bad = TopicMapParams { skip_map: true, cluster_space: ClusterSpace::Map, ..p };
     assert!(matches!(topic_map(&v, &bad, &c), Err(rzn_cluster::Error::InvalidParam { .. })));
+}
+
+/// R19a: Draft's clustering space must not collapse. At 80 epochs (R19 before R19a) 200,000 arXiv rows fell
+/// to 2 clusters with no noise; a synthetic set above 10,000 rows (where the large-data epochs apply) at
+/// Draft's settings keeps many clusters.
+#[test]
+fn draft_clustering_space_keeps_clusters() {
+    let (x, _) = mixture(12_000, 24, 24, 0.6, 21);
+    let v = Vectors::new(&x, 24, Metric::Cosine).unwrap();
+    let c = Control { seed: 1, ..Default::default() };
+    let p = TopicMapParams { ram_cap: Some(4 << 30), ..TopicMapParams::preset(Quality::Draft) };
+    let tm = topic_map(&v, &p, &c).unwrap();
+    let k = tm.clustering.labels.n_clusters();
+    eprintln!("Draft, 12,000 rows of 24 topics: {k} clusters");
+    assert!(k >= 12, "{k} clusters");
 }

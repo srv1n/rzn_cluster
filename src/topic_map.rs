@@ -36,10 +36,24 @@ impl Default for ClusterSpace {
 }
 
 impl ClusterSpace {
-    /// A 5-D layout with `min_dist` 0 and the preset's epochs ([`LayoutParams::preset`]).
+    /// A 5-D layout with `min_dist` 0 and, above 10,000 rows, 125 epochs in `Draft` and 200 otherwise
+    /// (ruling R19a): `Draft`'s 80 epochs are for the 2-D map only. At 80 epochs the clustering space of
+    /// 200,000 arXiv rows collapsed to 2 clusters with no noise, with any seed or kNN setting; 100 was the
+    /// fewest measured that did not, and 125 adds a quarter for data not measured (S20,
+    /// `docs/ALGORITHMS.md`).
     pub fn preset(q: Quality) -> ClusterSpace {
-        ClusterSpace::Layout(LayoutParams { dim: 5, min_dist: 0.0, ..LayoutParams::preset(q) })
+        ClusterSpace::Layout(LayoutParams {
+            dim: 5,
+            min_dist: 0.0,
+            large_epochs: space_epochs(q),
+            ..LayoutParams::preset(q)
+        })
     }
+}
+
+/// The clustering space's layout epochs above 10,000 rows in a preset (ruling R19a).
+pub(crate) fn space_epochs(q: Quality) -> usize {
+    if q == Quality::Draft { 125 } else { 200 }
 }
 
 /// Parameters of [`topic_map`].
@@ -309,6 +323,10 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
             hints.limits.bits_min_dim = p.knn.bits_min_dim;
             hints.limits.code_dims = p.knn.code_dims;
             hints.limits.large_epochs = p.map.large_epochs;
+            hints.limits.space_epochs = match &p.cluster_space {
+                ClusterSpace::Layout(l) => l.large_epochs,
+                ClusterSpace::Map => 0,
+            };
             hints.limits.layouts = if p.skip_map { 1 } else { 2 };
             plan(n, d, &machine, &p.budget, &hints)
         }

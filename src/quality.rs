@@ -12,7 +12,8 @@
 /// |---|---|---|---|
 /// | kNN recall target | 0.85 to 0.90 | 0.95 to 0.98 | 0.99 or more |
 /// | Codes the kNN search compares (rows of 1,024 values or more; full rows below) | 1-bit | 1-bit | int8 (from 256 values) |
-/// | Layout epochs above 10,000 rows | 80 | 200 | 200 |
+/// | 2-D map epochs above 10,000 rows | 80 | 200 | 200 |
+/// | Clustering-space epochs above 10,000 rows (ruling R19a) | 125 | 200 | 200 |
 /// | Spec 5.3 memory target (700 bytes per row + 0.5 GB) | kept | kept | may be exceeded (ruling R17) |
 ///
 /// The default is `Draft` (ruling R16): a first look at a large dataset should be fast. Its clusters are

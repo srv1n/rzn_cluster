@@ -24,9 +24,9 @@
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use rzn_cluster::{
-    Control, HdbscanParams, KeywordParams, KnnCodes, KnnGraph, KnnMethod, KnnParams, Label, Labels, LayoutParams,
-    Machine, Metric, Plan, PlanLimits, Progress, Quality, Reduction, Stage, TermDocs, TopicMapParams, Vectors,
-    centroids, compare, hdbscan, keywords, knn_graph, layout, plan, reduce, topic_map, topic_tree,
+    ClusterSpace, Control, HdbscanParams, KeywordParams, KnnCodes, KnnGraph, KnnMethod, KnnParams, Label, Labels,
+    LayoutParams, Machine, Metric, Plan, PlanLimits, Progress, Quality, Reduction, Stage, TermDocs, TopicMapParams,
+    Vectors, centroids, compare, hdbscan, keywords, knn_graph, layout, plan, reduce, topic_map, topic_tree,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
@@ -185,6 +185,8 @@ struct Opts {
     cell_factor: Option<f32>,
     bits_min_dim: Option<usize>,
     code_dims: Option<usize>,
+    large_epochs: Option<usize>,
+    space_epochs: Option<usize>,
 }
 
 fn opts(a: &[String]) -> Opts {
@@ -218,6 +220,8 @@ fn opts(a: &[String]) -> Opts {
         cell_factor: get("--cell-factor").map(|s| s.parse().unwrap()),
         bits_min_dim: get("--bits-min-dim").map(|s| s.parse().unwrap()),
         code_dims: get("--code-dims").map(|s| s.parse().unwrap()),
+        large_epochs: get("--large-epochs").map(|s| s.parse().unwrap()),
+        space_epochs: get("--space-epochs").map(|s| s.parse().unwrap()),
     }
 }
 
@@ -380,7 +384,7 @@ fn map(path: &str, out: &str, o: &Opts) {
     let (mcs, ms) = resolved(&hp, v.kept().len());
     println!("hdbscan: min_cluster_size {mcs}, min_samples {ms}; seed {}", o.seed);
     println!("quality {:?}, skip_map {}", o.quality, o.skip_map);
-    let p = TopicMapParams {
+    let mut p = TopicMapParams {
         plan: Some(pl),
         machine: Some(m),
         hdbscan: hp.clone(),
@@ -388,6 +392,20 @@ fn map(path: &str, out: &str, o: &Opts) {
         skip_map: o.skip_map,
         ..TopicMapParams::preset(o.quality)
     };
+    if let Some(e) = o.large_epochs {
+        p.map.large_epochs = e;
+        if let ClusterSpace::Layout(l) = &mut p.cluster_space {
+            l.large_epochs = e;
+        }
+    }
+    if let (Some(e), ClusterSpace::Layout(l)) = (o.space_epochs, &mut p.cluster_space) {
+        l.large_epochs = e;
+    }
+    let space = match &p.cluster_space {
+        ClusterSpace::Layout(l) => l.large_epochs,
+        ClusterSpace::Map => p.map.large_epochs,
+    };
+    println!("layout epochs above 10,000 rows: map {}, clustering space {space}", p.map.large_epochs);
     let tl = Timeline { t0: Instant::now(), segs: Mutex::new(Vec::new()) };
     let cb = |pr: Progress| tl.on(pr);
     let c = Control { seed: o.seed, cancel: None, progress: Some(&cb) };
@@ -617,7 +635,14 @@ fn graph(path: &str, out: &str, o: &Opts) {
     if !o.layout5 {
         return;
     }
-    let lp = LayoutParams { dim: 5, min_dist: 0.0, ..LayoutParams::preset(o.quality) };
+    let mut lp = match ClusterSpace::preset(o.quality) {
+        ClusterSpace::Layout(l) => l,
+        ClusterSpace::Map => LayoutParams { dim: 5, min_dist: 0.0, ..LayoutParams::preset(o.quality) },
+    };
+    if let Some(e) = o.space_epochs.or(o.large_epochs) {
+        lp.large_epochs = e;
+    }
+    println!("5-D layout epochs above 10,000 rows: {}", lp.large_epochs);
     let l = load();
     let t = Instant::now();
     let lay = layout(fv, &g, &lp, &c).unwrap();
