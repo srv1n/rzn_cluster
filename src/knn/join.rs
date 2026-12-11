@@ -9,9 +9,10 @@
 //! ([`super::polish`]). Every cell's work is fixed by the partition, so the bytes do not depend on the
 //! thread count.
 
+use super::codes::Space;
 use super::{CAND_BLOCK, Cells, NONE, polish};
 use crate::control::{Control, Stage};
-use crate::data::{Metric, Vectors};
+use crate::data::Vectors;
 use crate::error::{Result, try_vec};
 use crate::linalg::{BLOCK, dots, push_top};
 use rayon::prelude::*;
@@ -23,12 +24,13 @@ impl Cells {
     /// Searches every cell's members (or, with `only`, just those nodes, against nodes marked in its
     /// mask) against their home cell and each one's own `probes` nearest other cells by centroid.
     /// Lists come back in node order, or in the order of `only`'s nodes. With `exact`, each list's
-    /// distances are recomputed from the row differences ([`polish`]); without, they stay the kernel's.
+    /// distances are recomputed from the row differences ([`polish`]); without, they stay those `space`
+    /// measures.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn search(
+    pub(super) fn search<S: Space>(
         &self,
         v: &Vectors,
-        sq: &[f32],
+        space: &S,
         probes: usize,
         only: Option<(&[u32], &[bool])>,
         k: usize,
@@ -124,7 +126,7 @@ impl Cells {
                     let pos: Vec<u32> = (starts[cl] as u32..starts[cl + 1] as u32)
                         .chain(probing[pstart[cl]..pstart[cl + 1]].iter().copied())
                         .collect();
-                    let (ri, rd) = join(v, sq, &queries, &pos, self.members(cl), keep, k)?;
+                    let (ri, rd) = join(space, &queries, &pos, self.members(cl), keep, k)?;
                     tracker.step(pos.len() as u64)?;
                     Ok((pos, ri, rd))
                 })
@@ -205,19 +207,16 @@ impl Cells {
 }
 
 /// Top-k of the queries at positions `pos` of `queries` among the members of one cell (those `keep`
-/// marks, when given), skipping each query itself; ranked by the kernel's distances (squared Euclidean
-/// or 1 - cosine).
-fn join(
-    v: &Vectors,
-    sq: &[f32],
+/// marks, when given), skipping each query itself; ranked by the distances `space` measures (squared
+/// Euclidean or 1 - cosine, or their estimates from codes).
+fn join<S: Space>(
+    space: &S,
     queries: &[u32],
     pos: &[u32],
     members: &[u32],
     keep: Option<&[bool]>,
     k: usize,
 ) -> Result<(Vec<u32>, Vec<f32>)> {
-    let d = v.dim();
-    let cosine = v.metric() == Metric::Cosine;
     let mut ids = vec![NONE; pos.len() * k];
     let mut dist = vec![f32::INFINITY; pos.len() * k];
     let filtered: Vec<u32>;
@@ -233,30 +232,27 @@ fn join(
     }
     let chunks: Vec<&[u32]> = cands.chunks(CAND_BLOCK).collect();
     let (mut cbuf, mut qbuf, mut qids, mut out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut tmp = S::Tmp::default();
     if chunks.len() == 1 {
-        v.gather(chunks[0], &mut cbuf);
+        space.gather(chunks[0], &mut cbuf);
     }
     for (b, block) in pos.chunks(BLOCK).enumerate() {
         qids.clear();
         qids.extend(block.iter().map(|&p| queries[p as usize]));
-        v.gather(&qids, &mut qbuf);
+        space.gather(&qids, &mut qbuf);
         for chunk in &chunks {
             if chunks.len() > 1 {
-                v.gather(chunk, &mut cbuf);
+                space.gather(chunk, &mut cbuf);
             }
             let p = chunk.len();
-            out.clear();
-            out.resize(qids.len() * p, 0.0);
-            dots(&qbuf, &cbuf, d, &mut out)?;
+            space.cross(&qbuf, &qids, &cbuf, chunk, &mut out, &mut tmp)?;
             for (r, &qid) in qids.iter().enumerate() {
                 let qi = b * BLOCK + r;
-                let qs = sq[qid as usize];
                 let (ri, rd) = (&mut ids[qi * k..(qi + 1) * k], &mut dist[qi * k..(qi + 1) * k]);
-                for (&dot, &cid) in out[r * p..(r + 1) * p].iter().zip(*chunk) {
+                for (&e, &cid) in out[r * p..(r + 1) * p].iter().zip(*chunk) {
                     if cid == qid {
                         continue;
                     }
-                    let e = if cosine { (1.0 - dot).max(0.0) } else { (qs + sq[cid as usize] - 2.0 * dot).max(0.0) };
                     if e <= rd[k - 1] {
                         push_top(ri, rd, cid, e);
                     }

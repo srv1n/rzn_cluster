@@ -1,7 +1,8 @@
 //! The matrix-multiply kernel and helpers around it.
 //!
-//! This file holds the crate's only `unsafe`: one checked call into `matrixmultiply::sgemm`. The kernel
-//! is always called on one thread for one block; callers run blocks in parallel with Rayon
+//! This file holds the crate's only `unsafe`: one checked call into `matrixmultiply::sgemm`, and the
+//! calls into the bit-count and int8 loops compiled for CPU features detected at run time (S20). The
+//! kernel is always called on one thread for one block; callers run blocks in parallel with Rayon
 //! (spec 2.2), so results do not depend on the thread count.
 #![allow(unsafe_code)]
 
@@ -50,6 +51,171 @@ pub(crate) const INT8_MISSING: i8 = i8::MIN;
 pub(crate) fn dequantise(codes: &[i8], scales: &[f32], out: &mut [f32]) {
     for ((o, &q), &s) in out.iter_mut().zip(codes).zip(scales) {
         *o = if q == INT8_MISSING { f32::NAN } else { f32::from(q) * s };
+    }
+}
+
+/// Hamming distances of one bit code against a block of codes: `out[j]` is the number of differing bits
+/// of `q` and `b[j * w..(j + 1) * w]`, where `w = q.len()`. `b.len()` is `out.len() * w`.
+///
+/// The count is exact, so the result does not depend on how it is computed. On x86-64 the loop is
+/// compiled a second time with the `popcnt` (and, where present, `avx2`) instructions, chosen at run
+/// time; the baseline x86-64 target has neither, and its software count is several times slower.
+#[inline]
+pub(crate) fn hamming(q: &[u64], b: &[u64], out: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: the function only needs the two features, which were just detected.
+            unsafe { hamming_avx2(q, b, out) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: as above, for `popcnt`.
+            unsafe { hamming_popcnt(q, b, out) };
+            return;
+        }
+    }
+    hamming_plain(q, b, out);
+}
+
+#[inline(always)]
+fn hamming_plain(q: &[u64], b: &[u64], out: &mut [u32]) {
+    let w = q.len();
+    if w == 0 {
+        out.fill(0);
+        return;
+    }
+    for (o, row) in out.iter_mut().zip(b.chunks_exact(w)) {
+        let mut acc = 0u32;
+        for (x, y) in q.iter().zip(row) {
+            acc += (x ^ y).count_ones();
+        }
+        *o = acc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+fn hamming_avx2(q: &[u64], b: &[u64], out: &mut [u32]) {
+    hamming_plain(q, b, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+fn hamming_popcnt(q: &[u64], b: &[u64], out: &mut [u32]) {
+    hamming_plain(q, b, out);
+}
+
+/// Dot products of one int8 row against a block of int8 rows: `out[j] = sum_t a[t] * b[j * w + t]` in
+/// `i32`, where `w = a.len()` (exact for `w` up to 133,000 values of magnitude at most 127). `b.len()` is
+/// `out.len() * w`.
+///
+/// Exact integer arithmetic, so the result does not depend on how it is computed. On x86-64 with `avx2`
+/// (chosen at run time), 32 values at a time: `|a|` times `b` with `a`'s sign, by unsigned-by-signed byte
+/// multiply-add into 16 bits (at most 2 x 127 x 127, no saturation), then into 32-bit sums, four rows of
+/// `b` per load of `a`. Values must lie in -127..=127 (the codes are clamped there).
+#[inline]
+pub(crate) fn dots_i8(a: &[i8], b: &[i8], out: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the function only needs `avx2`, which was just detected.
+            unsafe { dots_i8_avx2(a, b, out) };
+            return;
+        }
+    }
+    dots_i8_plain(a, b, out);
+}
+
+#[inline(always)]
+fn dots_i8_plain(a: &[i8], b: &[i8], out: &mut [i32]) {
+    let w = a.len();
+    if w == 0 {
+        out.fill(0);
+        return;
+    }
+    for (o, row) in out.iter_mut().zip(b.chunks_exact(w)) {
+        // Products of two int8 values fit in i16 sums of two; 16 lanes of i32 partial sums.
+        let mut acc = [0i32; 16];
+        let (ca, cb) = (a.chunks_exact(16), row.chunks_exact(16));
+        let (ta, tb) = (ca.remainder(), cb.remainder());
+        for (x, y) in ca.zip(cb) {
+            for t in 0..16 {
+                acc[t] += i32::from(i16::from(x[t]) * i16::from(y[t]));
+            }
+        }
+        let mut s: i32 = acc.iter().sum();
+        for (&x, &y) in ta.iter().zip(tb) {
+            s += i32::from(x) * i32::from(y);
+        }
+        *o = s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dots_i8_avx2(a: &[i8], b: &[i8], out: &mut [i32]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_sign_epi8, _mm256_storeu_si256,
+    };
+    let w = a.len();
+    if w == 0 {
+        out.fill(0);
+        return;
+    }
+    let full = w / 32 * 32;
+    let ones = _mm256_set1_epi16(1);
+    let sum = |v: __m256i| -> i32 {
+        let mut lanes = [0i32; 8];
+        // SAFETY: `lanes` is 32 bytes; unaligned store.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), v) };
+        lanes.iter().sum()
+    };
+    let tail =
+        |row: &[i8]| -> i32 { a[full..].iter().zip(&row[full..]).map(|(&x, &y)| i32::from(x) * i32::from(y)).sum() };
+    let mut blocks = out.chunks_exact_mut(4).zip(b.chunks_exact(4 * w));
+    for (o, rows) in &mut blocks {
+        let (r0, r1, r2, r3) = (&rows[..w], &rows[w..2 * w], &rows[2 * w..3 * w], &rows[3 * w..]);
+        let (mut s0, mut s1, mut s2, mut s3) =
+            (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
+        let mut i = 0;
+        while i < full {
+            // SAFETY: `i + 32 <= full <= w`, and every row is `w` long; unaligned loads.
+            unsafe {
+                let x = _mm256_loadu_si256(a.as_ptr().add(i).cast());
+                let ax = _mm256_sign_epi8(x, x);
+                let dot = |r: &[i8]| {
+                    let y = _mm256_loadu_si256(r.as_ptr().add(i).cast());
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(y, x)), ones)
+                };
+                s0 = _mm256_add_epi32(s0, dot(r0));
+                s1 = _mm256_add_epi32(s1, dot(r1));
+                s2 = _mm256_add_epi32(s2, dot(r2));
+                s3 = _mm256_add_epi32(s3, dot(r3));
+            }
+            i += 32;
+        }
+        o[0] = sum(s0) + tail(r0);
+        o[1] = sum(s1) + tail(r1);
+        o[2] = sum(s2) + tail(r2);
+        o[3] = sum(s3) + tail(r3);
+    }
+    let done = out.len() / 4 * 4;
+    for (o, row) in out[done..].iter_mut().zip(b[done * w..].chunks_exact(w)) {
+        let mut s = _mm256_setzero_si256();
+        let mut i = 0;
+        while i < full {
+            // SAFETY: as above.
+            unsafe {
+                let x = _mm256_loadu_si256(a.as_ptr().add(i).cast());
+                let y = _mm256_loadu_si256(row.as_ptr().add(i).cast());
+                let p = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x));
+                s = _mm256_add_epi32(s, _mm256_madd_epi16(p, ones));
+            }
+            i += 32;
+        }
+        *o = sum(s) + tail(row);
     }
 }
 
@@ -147,6 +313,43 @@ mod tests {
         dots(&a, &a, 3, &mut out).unwrap();
         assert_eq!(out, [3.0; 4]);
         dots(&[], &a, 3, &mut []).unwrap();
+    }
+
+    /// The dispatched bit-count and int8 loops against the portable ones and against naive sums, every
+    /// width including remainders. Runs on every architecture.
+    #[test]
+    fn hamming_and_int8_dots_match_plain_loops() {
+        let mut rng = Rng::stream(3, 0, 0);
+        for w in [1usize, 2, 3, 12, 24, 33] {
+            let q: Vec<u64> = (0..w).map(|_| rng.next_u64()).collect();
+            let b: Vec<u64> = (0..7 * w).map(|_| rng.next_u64()).collect();
+            let mut out = vec![0u32; 7];
+            hamming(&q, &b, &mut out);
+            // The portable loop (what ships on Apple silicon) and the dispatched one agree exactly.
+            let mut plain = vec![0u32; 7];
+            hamming_plain(&q, &b, &mut plain);
+            assert_eq!(out, plain, "w {w}");
+            for (j, &o) in out.iter().enumerate() {
+                let want: u32 = (0..w).map(|t| (q[t] ^ b[j * w + t]).count_ones()).sum();
+                assert_eq!(o, want, "w {w} row {j}");
+            }
+        }
+        for w in [1usize, 15, 16, 17, 64, 100, 1536] {
+            let mut val = || (rng.below(255) as i32 - 127) as i8;
+            let a: Vec<i8> = (0..w).map(|_| val()).collect();
+            let mut b: Vec<i8> = (0..5 * w).map(|_| val()).collect();
+            // Extremes, so no partial sum can overflow unnoticed.
+            b[..w].fill(-127);
+            let mut out = vec![0i32; 5];
+            dots_i8(&a, &b, &mut out);
+            let mut plain = vec![0i32; 5];
+            dots_i8_plain(&a, &b, &mut plain);
+            assert_eq!(out, plain, "w {w}");
+            for (j, &o) in out.iter().enumerate() {
+                let want: i32 = (0..w).map(|t| i32::from(a[t]) * i32::from(b[j * w + t])).sum();
+                assert_eq!(o, want, "w {w} row {j}");
+            }
+        }
     }
 
     #[test]

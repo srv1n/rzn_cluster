@@ -12,7 +12,7 @@ use super::{HdbscanParams, mst::core_of};
 use crate::control::{Control, Stage};
 use crate::data::Vectors;
 use crate::error::{Error, Result, try_vec};
-use crate::knn::{KnnParams, knn_graph};
+use crate::knn::{KnnCodes, KnnParams, knn_graph};
 use rayon::prelude::*;
 
 /// Default neighbours per point on the graph path, as a multiple of `min_samples` (`docs/ALGORITHMS.md`,
@@ -46,7 +46,18 @@ pub(crate) fn graph_nodes(
     // The points are a low-dimensional layout, where the cell search is already close: NN-Descent on lists
     // of k only, not the default pool (S19, `docs/PERFORMANCE.md`: on DBpedia's 1M x 5 layout the same
     // 1,014 clusters in 9.6 s as with the pool of 64 in 29.9 s; without the descent a graph-path bar fails).
-    let knn = KnnParams { k, method: p.graph_knn, probes: 2, pool: k, ..Default::default() };
+    // Pinned here so the presets' kNN settings do not reach it: full rows (a layout is short), 2 cells per
+    // square root of the points (S20's presets; S19 used 1).
+    let knn = KnnParams {
+        k,
+        method: p.graph_knn,
+        probes: 2,
+        pool: k,
+        bits_pool: k,
+        codes: KnnCodes::Full,
+        cell_factor: 2.0,
+        ..Default::default()
+    };
     let g = knn_graph(points, &knn, c)?;
     if g.len() != n {
         return Err(Error::LengthMismatch { expected: n, got: g.len() });

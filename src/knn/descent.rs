@@ -15,10 +15,9 @@
 //! not depend on the thread count.
 
 use super::NONE;
+use super::codes::Space;
 use crate::control::{Control, Stage};
-use crate::data::{Metric, Vectors};
 use crate::error::{Result, try_vec};
-use crate::linalg::dots;
 use rayon::prelude::*;
 
 /// Nodes joined per batch (the lists are merged between batches).
@@ -43,11 +42,11 @@ pub(super) struct DescentParams {
 type Proposals = Vec<(u32, u32, f32)>;
 
 /// Runs the descent on lists of `kk` entries per node (`ids`, `dist`; sorted by (distance, id), distances
-/// as the kernel ranks them), visiting nodes in `order`. Returns the rounds run.
+/// as `space` measures them), visiting nodes in `order`. Returns the rounds run.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn descent(
-    v: &Vectors,
-    sq: &[f32],
+pub(super) fn descent<S: Space>(
+    space: &S,
+    n: usize,
     ids: &mut [u32],
     dist: &mut [f32],
     kk: usize,
@@ -55,7 +54,6 @@ pub(super) fn descent(
     order: &[u32],
     c: &Control,
 ) -> Result<usize> {
-    let n = v.n_nodes();
     let s = p.sample.max(1);
     let _span = tracing::debug_span!("descent", kk, rounds = p.rounds, sample = s).entered();
     let mut fresh = try_vec(n * kk, true)?;
@@ -90,7 +88,7 @@ pub(super) fn descent(
             let dist_r: &[f32] = dist;
             let job = |nodes: &[u32]| -> Result<(Proposals, f64)> {
                 let mut out = Vec::new();
-                let mut sc = Scratch::default();
+                let mut sc = Scratch::<S>::default();
                 let mut work = 0f64;
                 for &u in nodes {
                     let u = u as usize;
@@ -106,7 +104,7 @@ pub(super) fn descent(
                     let newset = &sc.new;
                     sc.old.retain(|j| newset.binary_search(j).is_err());
                     work += (sc.new.len() * (sc.new.len() + sc.old.len())) as f64;
-                    local_join(v, sq, ids_r, dist_r, kk, &mut sc, &mut out)?;
+                    local_join(space, ids_r, dist_r, kk, &mut sc, &mut out)?;
                 }
                 out.shrink_to_fit();
                 Ok((out, work))
@@ -131,14 +129,28 @@ pub(super) fn descent(
     Ok(done)
 }
 
-#[derive(Default)]
-struct Scratch {
+struct Scratch<S: Space> {
     new: Vec<u32>,
     old: Vec<u32>,
     all: Vec<u32>,
-    rows: Vec<f32>,
-    dots: Vec<f32>,
+    rows: Vec<S::Elem>,
+    dists: Vec<f32>,
     worst: Vec<f32>,
+    tmp: S::Tmp,
+}
+
+impl<S: Space> Default for Scratch<S> {
+    fn default() -> Self {
+        Scratch {
+            new: Vec::new(),
+            old: Vec::new(),
+            all: Vec::new(),
+            rows: Vec::new(),
+            dists: Vec::new(),
+            worst: Vec::new(),
+            tmp: S::Tmp::default(),
+        }
+    }
 }
 
 /// Lists of node ids per node, without padding, in parts of `block` nodes each kept as built (no copy
@@ -159,7 +171,7 @@ fn priority(a: u32, b: u32, salt: u64) -> u32 {
 }
 
 /// Target ranges the reverse lists are built in (a fixed number, so the work does not depend on threads).
-const RANGES: usize = 32;
+const RANGES: usize = 64;
 /// Nodes per parallel chunk when building lists.
 const CHUNK: usize = 4096;
 
@@ -208,38 +220,59 @@ impl Csr {
     }
 
     /// The reverse lists of the old and of the new list entries, each list the `s` entries of lowest
-    /// priority (then lowest id). Built in fixed ranges of targets, each scanning all entries once in node
-    /// order.
+    /// priority (then lowest id). The entries are bucketed by target range in one pass over fixed chunks of
+    /// sources, then each range's buckets are joined and sorted (S20: scanning every entry once per range
+    /// was a fifth of the descent's time).
     fn reverse(ids: &[u32], fresh: &[bool], kk: usize, s: usize, salt: u64) -> (Csr, Csr) {
         let n = ids.len() / kk;
         let per = n.div_ceil(RANGES).max(1);
-        // Entries of each kind, to size each range's vectors near their need (targets spread about evenly
-        // over the ranges) instead of growing them by doubling.
-        let all = ids.par_iter().filter(|&&j| j != NONE).count();
-        let new_all = fresh.par_iter().filter(|&&f| f).count();
-        let room = |t: usize| t / RANGES + t / (RANGES * 8) + 64;
-        type Part = ((Vec<u32>, Vec<u32>), (Vec<u32>, Vec<u32>));
-        let parts: Vec<Part> = (0..RANGES)
+        // Per chunk of sources: for each target range, the (target - lo, source) entries of each kind.
+        type Buckets = Vec<(Vec<u64>, Vec<u64>)>;
+        let chunks: Vec<Buckets> = (0..n.div_ceil(CHUNK))
             .into_par_iter()
-            .map(|r| {
-                let (lo, hi) = (r * per, ((r + 1) * per).min(n));
-                if lo >= hi {
-                    return Default::default();
-                }
-                // (target - lo, source) packed, one vector per kind.
-                let (mut old, mut new) = (Vec::with_capacity(room(all - new_all)), Vec::with_capacity(room(new_all)));
-                for u in 0..n {
+            .map(|ch| {
+                let mut b: Buckets = (0..RANGES).map(|_| (Vec::new(), Vec::new())).collect();
+                for u in ch * CHUNK..((ch + 1) * CHUNK).min(n) {
                     let (li, lf) = (&ids[u * kk..(u + 1) * kk], &fresh[u * kk..(u + 1) * kk]);
                     for (&t, &f) in li.iter().zip(lf) {
                         if t == NONE {
                             break;
                         }
                         let t = t as usize;
-                        if t >= lo && t < hi {
-                            let e = ((t - lo) as u64) << 32 | u as u64;
-                            if f { new.push(e) } else { old.push(e) }
-                        }
+                        let r = t / per;
+                        let e = ((t - r * per) as u64) << 32 | u as u64;
+                        if f { b[r].1.push(e) } else { b[r].0.push(e) }
                     }
+                }
+                for (o, w) in &mut b {
+                    o.shrink_to_fit();
+                    w.shrink_to_fit();
+                }
+                b
+            })
+            .collect();
+        // Buckets by range, then chunk.
+        let mut by_range: Vec<Vec<(Vec<u64>, Vec<u64>)>> =
+            (0..RANGES).map(|_| Vec::with_capacity(chunks.len())).collect();
+        for b in chunks {
+            for (r, pair) in b.into_iter().enumerate() {
+                by_range[r].push(pair);
+            }
+        }
+        type Part = ((Vec<u32>, Vec<u32>), (Vec<u32>, Vec<u32>));
+        let parts: Vec<Part> = by_range
+            .into_par_iter()
+            .enumerate()
+            .map(|(r, buckets)| {
+                let (lo, hi) = (r * per, ((r + 1) * per).min(n));
+                if lo >= hi {
+                    return Default::default();
+                }
+                let (no, nn) = buckets.iter().fold((0, 0), |a, b| (a.0 + b.0.len(), a.1 + b.1.len()));
+                let (mut old, mut new) = (Vec::with_capacity(no), Vec::with_capacity(nn));
+                for (o, w) in buckets {
+                    old.extend_from_slice(&o);
+                    new.extend_from_slice(&w);
                 }
                 let mut keys = Vec::new();
                 let mut lists = |mut ent: Vec<u64>| {
@@ -354,17 +387,15 @@ fn pick(
 
 /// The local join of one node: its new set against itself and against its old set. Pairs closer than an
 /// end's current worst entry are proposed to that end, as (end, other, distance).
-fn local_join(
-    v: &Vectors,
-    sq: &[f32],
+fn local_join<S: Space>(
+    space: &S,
     ids: &[u32],
     dist: &[f32],
     kk: usize,
-    sc: &mut Scratch,
+    sc: &mut Scratch<S>,
     out: &mut Proposals,
 ) -> Result<()> {
-    let d = v.dim();
-    let cosine = v.metric() == Metric::Cosine;
+    let w = space.width();
     let nn = sc.new.len();
     sc.all.clear();
     sc.all.extend_from_slice(&sc.new);
@@ -373,7 +404,7 @@ fn local_join(
     if m < 2 {
         return Ok(());
     }
-    v.gather(&sc.all, &mut sc.rows);
+    space.gather(&sc.all, &mut sc.rows);
     sc.worst.clear();
     sc.worst.extend(sc.all.iter().map(|&a| dist[a as usize * kk + kk - 1]));
     let list = |a: u32| &ids[a as usize * kk..(a as usize + 1) * kk];
@@ -384,18 +415,22 @@ fn local_join(
         if lo == hi {
             continue;
         }
-        let w = m - lo;
-        sc.dots.clear();
-        sc.dots.resize((hi - lo) * w, 0.0);
-        dots(&sc.rows[lo * d..hi * d], &sc.rows[lo * d..], d, &mut sc.dots)?;
+        let cols = m - lo;
+        space.cross(
+            &sc.rows[lo * w..hi * w],
+            &sc.all[lo..hi],
+            &sc.rows[lo * w..],
+            &sc.all[lo..],
+            &mut sc.dists,
+            &mut sc.tmp,
+        )?;
         for i in lo..hi {
             let a = sc.all[i];
-            let (wa, sa) = (sc.worst[i], sq[a as usize]);
-            let row = &sc.dots[(i - lo) * w..(i - lo + 1) * w];
+            let wa = sc.worst[i];
+            let row = &sc.dists[(i - lo) * cols..(i - lo + 1) * cols];
             for j in i + 1..m {
                 let b = sc.all[j];
-                let dot = row[j - lo];
-                let e = if cosine { (1.0 - dot).max(0.0) } else { (sa + sq[b as usize] - 2.0 * dot).max(0.0) };
+                let e = row[j - lo];
                 if e < wa && !list(a).contains(&b) {
                     out.push((a, b, e));
                 }

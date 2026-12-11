@@ -135,7 +135,7 @@ early descent phases on an 8-bit copy of the rows (`progressive_build`), which o
 allow beside the caller's input. The crate's version (`src/knn/descent.rs`, S19):
 
 - **Start.** The partitioned join, not random-projection trees: it reuses the kernel and the k-means the crate
-  needs anyway, and gives lists of `pool` entries (default 64) that are a good start (S18: 0.70 recall at 15
+  needs anyway, and gives lists of `pool` entries (64 in S19; the preset's since S20) that are a good start (S18: 0.70 recall at 15
   on 1,536-d DBpedia with 2 probes and no refinement). Each row's probe cells come from the same pass that
   assigns it to its cell. Cells over 4 times the mean size are split with 2-means so one dense blob of
   near-duplicates cannot make the join quadratic.
@@ -160,20 +160,76 @@ allow beside the caller's input. The crate's version (`src/knn/descent.rs`, S19)
 
 Cost: about `pool`² dot products per row over all rounds, so time grows a little slower than the square of
 `pool`, and about 19 to 20 bytes per row and pool entry of working memory (the lists, one round's candidate sets
-and the proposals); recall rises with it. The default 64 is the largest pool inside spec 5.3's memory target at
-1M rows (numbers in `docs/BENCHMARKS.md`, S19). Against pynndescent at equal recall it is slower (1.2 to 1.9
-times), largely because pynndescent's early phases read 8-bit rows, a quarter of the memory traffic; the crate's
-int8 working copy is the planner's choice for memory, and its kernel still works in `f32`. `refine: 0` returns
+and the proposals); recall rises with it. In S19, 64 was the largest pool inside spec 5.3's memory target at
+1M rows (numbers in `docs/BENCHMARKS.md`, S19), and against pynndescent at equal recall the step was slower (1.2
+to 1.9 times), largely because the joins gathered full rows. S20's codes (below) shrink what is gathered. `refine: 0` returns
 the partitioned join's own lists (`k` long).
 The cell assignment is kept in the graph value (and its centroids, for `place`). `KnnGraph::from_parts` takes a
 caller's own neighbours and skips this step.
 
+### Compressed codes and the partition sketch (S20, rulings R16 to R18)
+
+From S20 the cell search and the descent can compare compressed codes of the rows instead of the rows
+(`KnnParams::codes`, `src/knn/codes.rs`); the lists are then re-ranked on the full rows, so the graph's
+distances stay exact.
+
+- **The map.** Every row (or its first `code_dims` values) is centred on the mean row, then put through
+  three rounds of random signs, a random permutation and Walsh-Hadamard transforms on blocks of a power of
+  two (up to 1,024; the width is padded to a multiple of 64). The map is orthogonal, so it keeps distances,
+  and it spreads each row's energy evenly over its values, which a sign code and a single per-row scale
+  need. Seeded from `Control::seed`; the mean is summed in `f64` over fixed chunks.
+- **1-bit codes** (`KnnCodes::Bits`, Draft and Standard): the sign of each mapped value and the norm of the
+  centred row. The angle between two centred rows is estimated from the bits that differ, `pi * h / B`
+  (Charikar 2002; RaBitQ, Gao and Long 2024, uses the same sign code with an asymmetric estimator), and the
+  distance from the two norms and that angle. A comparison is a popcount over `B / 64` words: 196 bytes per
+  row at 1,536 values against 6,144 for the row. Before S20, the descent spent its time gathering rows from
+  all over the input; with codes the gathered block is 32 times smaller.
+- **int8 codes** (`KnnCodes::Int8`, Thorough): the mapped values as signed bytes with one scale per row,
+  compared by `i8 x i8 -> i32` dot products (`linalg::dots_i8`). Decoding each gathered block into `f32` for
+  the block kernel instead measured the same on arXiv (23.2 against 23.3 s), so only the integer path is kept.
+- **Re-rank.** After the descent, the first `rerank` entries of each list (Draft and Standard: the whole
+  pool) get their distances from row differences on the full rows and are sorted again; the nearest `k`
+  are kept. A neighbour the codes ranked outside the pool is not recovered, so recall is set by the pool.
+- **Partition sketch.** For rows of 256 values or more, the k-means cells are trained and assigned on the
+  first 128 mapped values (a random projection of the centred rows) instead of the rows, then each cell's
+  centroid is recomputed as the mean of its members' full rows, which `place` needs. On DBpedia 1M with
+  1-bit codes at pool 32 this cut the partition from 17.8 to 2.5 s, and recall went from 0.8905 to 0.8974.
+  Twice the cells (`cell_factor` 2, Draft and Standard) cost 5.6 s of partition but halve the cell search
+  (14.4 to 7.9 s): 46.1 s in all against 50.7 s. If the guards would drop or merge a sketch row, the cells
+  are trained on the rows instead.
+- **Kernels.** `linalg::hamming` and `linalg::dots_i8` pick an AVX2 (or POPCNT) version at run time on x86
+  and a plain loop elsewhere; all are integer sums, so every version gives the same bytes, and a unit test
+  runs the plain loop beside the dispatched one on every architecture.
+- **Determinism.** The codes are a function of the row, the mean and the seed; distances from codes are
+  integer counts or integer dots turned into `f32` in a fixed order. Same bytes at 1 and 8 threads
+  (`tests/presets.rs`).
+
+**When 1-bit codes are used (`KnnParams::bits_min_dim`, 1,024 in every preset).** Fewer bits rank close
+neighbours more coarsely, and the descent then stops on lists it cannot improve. Measured on this box
+(`docs/BENCHMARKS.md`, S20), kNN seconds and recall at 15 against exact search at the same width:
+
+| Data, width | 1-bit, pool 32 | 1-bit, pool 48 | Full rows, pool 24 | Full rows, pool 32 |
+|---|---|---|---|---|
+| arXiv 200k, 768 | | 9.9 s, 0.865 | 11.2 s, 0.956 | 13.6 s, 0.976 |
+| DBpedia 1M cut to 768 | 36.3 s, 0.813 | 52.4 s, 0.887 | 68.9 s, 0.934 | 89.7 s, 0.957 |
+| DBpedia 1M cut to 1,024 | 42.4 s, 0.851 | 56.4 s, 0.920 | 86.9 s, 0.933 | 105.2 s, 0.958 |
+| DBpedia 1M, 1,536 | 48.2 s, 0.893 | 61.9 s, 0.949 | 108.3 s, 0.935 | 132.3 s, 0.957 |
+
+At 768 values the codes stall: on arXiv the 48-entry pool reaches 0.865 in 9.9 s, where full rows reach
+0.956 in 11.2 s; on DBpedia cut to 768 they are no faster than full rows at matching recall. From 1,024 the
+codes reach a recall the full rows need about 1.5 times the time for (0.920 in 56 s against about 0.92 in
+about 80 s), and at 1,536 about 2 times. So the presets use 1-bit codes from 1,024 values and full rows
+below; `bits_min_dim` moves the cut (never below 256).
+
 ### Parameters
 
-`KnnParams { k: 15, method: Auto, exact_below: 30,000, cells: None (cell_factor 1.0 times sqrt of the kept rows),
-probes: 2, dup_eps: 0.0, refine: 10, pool: 64 }`. The recall bar (at k = 15, at least 0.90 against the exact
-graph) is in `docs/PERFORMANCE.md`, S3; eval E2 set the target at about 0.99; the S19 defaults are measured in
-`docs/BENCHMARKS.md`.
+`KnnParams::default()` is `KnnParams::preset(Quality::Draft)` (S20): `{ k: 15, method: Auto, exact_below: 30,000,
+cells: None (cell_factor 2 times sqrt of the kept rows), probes: 2, dup_eps: 0.0, refine: 10, pool: 16, bits_pool: 32,
+codes: Bits, rerank: 0 (the whole pool), bits_min_dim: 1,024, code_dims: 0 }`. `Standard` sets `pool` 24 and
+`bits_pool` 50; `Thorough` sets `codes: Int8`, `pool` 80 and `rerank` 32. The recall bar (at k = 15, at least 0.90
+against the exact graph) is in `docs/PERFORMANCE.md`, S3; eval E2 set the target at about 0.99, and ruling R16 sets
+one per preset (Draft 0.85 to 0.90, Standard 0.95 to 0.98, Thorough 0.99 or more); the presets are measured in
+`docs/BENCHMARKS.md` (S20).
 
 ## 5. Reduction (`reduce.rs`, spec 2.12 and rulings R2, R4, P1)
 
@@ -236,8 +292,62 @@ the reference points fixed, negatives drawn from them, and each moving point's r
 
 ### Parameters
 
-`LayoutParams { dim: 2, min_dist: 0.1, spread: 1.0, epochs: None (500 up to 10,000 nodes, 200 above), learning_rate:
-1.0, repulsion: 1.0, negative_samples: 5, optimizer: Sgd }`. The clustering space uses `dim: 5, min_dist: 0.0` (part 7).
+`LayoutParams { dim: 2, min_dist: 0.1, spread: 1.0, epochs: None (500 up to 10,000 nodes, large_epochs above),
+large_epochs: 80, learning_rate: 1.0, repulsion: 1.0, negative_samples: 5, optimizer: Sgd }`. The clustering space
+uses `dim: 5, min_dist: 0.0` (part 7). `large_epochs` is the preset's (rulings R19 and R19a): the 2-D map runs 80
+in `Draft` (the default) and 200 in `Standard` and `Thorough`; the 5-D clustering space runs 200 in every
+preset. Epoch time is linear in the epoch count. `TopicMapParams::skip_map` (opt-in, off in every preset) skips
+the 2-D map's epochs and returns its PCA start as the map.
+
+**Why the clustering space keeps 200 epochs in Draft (S20, ruling R19a).** R19 first gave `Draft` 80
+epochs for both layouts. On the 200,000-row arXiv sample (InstructorXL, 768 values) the 5-D layout at 80 epochs
+gave HDBSCAN **2 clusters and 0% noise**, against 305 clusters and 56% noise for `Standard`. It repeated with seed
+2, with `Standard`'s kNN graph (recall 0.951) at 80 epochs, and with a larger pool: the epoch count caused it,
+not the graph. DBpedia 1M at 80 epochs did not collapse (936 clusters, against 1,008 for `Standard`).
+
+The drop from about 290 clusters to 2 is a threshold in excess-of-mass selection, not in the layout. Nothing in
+the optimiser switches on the epoch count: the step size decays linearly to 0 over the epochs, the negative
+samples per edge are fixed, and the one epoch-dependent cut (edges lighter than `max_weight / epochs` are never
+sampled, as in `umap-learn`) moves smoothly. The layouts at 80, 90, 100, 125 and 200 epochs look alike (spread
+per dimension 3.4 to 1.3, median core distance 0.128 at 80 and 0.123 at 90). What they share is a **191-point
+island**: in every layout the root of the condensed tree splits first into those 191 points and the other 199,809
+(nothing falls out before), so the 199,809 become an ordinary cluster that selection may keep whole; the root
+itself is never selected, its large child can be. That child is kept when its own stability beats the best
+selection inside it. Python `hdbscan` 0.8 on the same saved layouts (`min_cluster_size` 67, `min_samples` 10):
+
+| Clustering-space epochs | 80 | 90 | 100 | 125 | 200 |
+|---|---|---|---|---|---|
+| Large child: own stability | 307,264 | 291,939 | 264,995 | 239,049 | 165,309 |
+| Large child: best selection inside it | 257,458 | 276,409 | 290,718 | 338,629 | 418,175 |
+| Python `hdbscan` clusters | **2** | **2** | 291 | 273 | 319 |
+| This crate's clusters (graph path) | **2** | 264 | 259 | 271 | 319 |
+
+Both stabilities move smoothly with the epochs; the comparison between them flips between 90 and 100 epochs
+for this seed (this crate's graph-path tree, which differs slightly from the exact one, keeps the clusters at 90).
+With more epochs the topics inside the large child separate, so the stability below it grows while its own
+shrinks. Where the flip falls depends on the seed, and the same comparison lower in the tree keeps one cluster of
+about 7% of the rows that `Thorough` splits into many. `topic_map` at `Draft`'s kNN settings with the map at 80
+(clusters; share of the rows in the largest cluster; ARI all / clustered against `Thorough`):
+
+| Clustering-space epochs | Seed 1 | Seed 2 | Seed 3 |
+|---|---|---|---|
+| 80 | **2; 99.9%** | **2; 99.9%** | |
+| 100 | 288; 1.4% | | |
+| 120 | 275; 6.8% | | |
+| 125 | 278; 6.8%; 0.551 / 0.658 | 296; 1.3%; 0.597 / 0.932 | **2; 99.9%** |
+| 150 | 261; 6.8%; 0.533 / 0.613 | 282; 7.0%; 0.550 / 0.640 | |
+| 200 | 324; 1.5%; 0.646 / 0.940 | 317; 1.3%; 0.593 / 0.896 | 290; 7.3%; 0.553 / 0.670 |
+
+(`Standard`: 305; 1.6%; 0.709 / 0.954. `Thorough` seed 2 against seed 1: 0.695 / 0.950.) So R19a's rule (the
+fewest epochs that do not collapse, plus at least a quarter) gives 200: 125 collapsed with seed 3 and 150 kept
+the 7% cluster with both seeds. `Draft`'s clustering space therefore runs `Standard`'s 200, and `Draft` saves
+time only in the kNN step and the 2-D map. The partial flip still happened once at 200 (seed 3 above); how often
+it reaches the 200-epoch runs of every preset is counted in `docs/BENCHMARKS.md` (S20). DBpedia 1M did not
+collapse at any epoch count measured (80, 125, 200). Neither HDBSCAN implementation has a bug here. A guard
+against one cluster taking most of the rows (like `hdbscan`'s `max_cluster_size`) would remove the cliff, but it
+changes the method; it is left to the owner and not part of S20. `tests/presets.rs` runs a 12,000-row synthetic
+set at `Draft`'s settings and checks that it keeps many clusters; it cannot reproduce the arXiv collapse, which
+needed real data.
 
 ### Measurements
 

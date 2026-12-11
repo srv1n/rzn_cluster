@@ -571,7 +571,8 @@ measured (at 484 GFLOP/s calibrated). The epoch constant comes from a loaded run
 ### Not met, and why
 
 - **Spec 5.2 interim rule at 1M**: the 5-D layout (96.3 s) takes 1.27 times the kNN step (75.6 s). See S5
-  above. The fix is a design change (fewer epochs, or another schedule, for the clustering space).
+  above. The fix is a design change (fewer epochs, or another schedule, for the clustering space). (Rule
+  dropped by ruling R19 in S20.)
 - **k-means at 100k: 3.3 to 3.6 times scikit-learn.** That is over 2 times, so it is reported; it is under
   the 4 times fail line. At 1M the ratio is 1.75. The gap is the matrix kernel. NumPy's `sgemm` on
   Accelerate runs on the M1's matrix unit: 975 GFLOP/s at this shape, measured at load 38. The pure-Rust
@@ -582,8 +583,8 @@ measured (at 484 GFLOP/s calibrated). The epoch constant comes from a loaded run
   minutes (above).
 - **5M x 256 completed on both machines.** The Mac took 1,791.0 s at 16 probes, on its third attempt, run
   alone. x86 took 2,312.6 s at 8 probes. Both met the memory target.
-- **Spec 5.2 interim rule on x86: fails by more.** At 1M the 5-D layout took 144.6 s against 58.7 s for
-  the kNN step (2.46 times). At 5M the layouts took 620 and 1,076 s against 274 + 59 s for the kNN step
+- **Spec 5.2 interim rule on x86: fails by more** (rule dropped by ruling R19 in S20). At 1M the 5-D layout
+  took 144.6 s against 58.7 s for the kNN step (2.46 times). At 5M the layouts took 620 and 1,076 s against 274 + 59 s for the kNN step
   (Neighbors and Refine). See the x86 subsection and the options below.
 - **The planner's time estimate is 2 times low at 5M on x86**: 1,199.5 s against 2,312.6 s (below).
 
@@ -714,6 +715,10 @@ a second large point measured on the M1, so the constants are not retuned here. 
 clearly right. Until then the estimate is reliable to 1M and low by about 2 times at 5M.
 
 ### Options for the spec 5.2 interim rule (for the owner; none implemented)
+
+**Superseded (S20, ruling R19):** the interim rule is dropped and replaced by measured times per preset (S20
+section below). Options 1 and 2 are now in the crate: `Draft` (the default) runs 80 layout epochs above
+10,000 rows, and `TopicMapParams::skip_map` (opt-in) skips the 2-D map.
 
 The rule fails because the kNN step became fast (the S14 fix) while the layouts stay memory-bound. The
 spec 5.4 bars hold by a wide margin: the layouts take under 0.05 of seeded umap-learn's time, and under
@@ -863,3 +868,31 @@ HDBSCAN's graph path builds its own kNN graph of the 5-D layout (k 20 at `min_sa
 
 Without the descent `graph_path_bar` (the graph path against exact HDBSCAN on the fixtures) fails, so the
 committed setting is the cheapest that passes. The graph path is now about half S18's time.
+
+## S20: presets (x86 server, 11 Dec 2026)
+
+Ruling R19 replaces spec 5.2's interim rule (no layout or HDBSCAN stage longer than the kNN step) with measured
+times per preset. Whole `topic_map` on the S18 public sets, on a cx43 about 1.5 times slower than the S19 box
+(`calibrate()` 305 to 364 GFLOP/s here against 602 to 639 there); details, recall and agreement in
+`docs/BENCHMARKS.md`, S20.
+
+Layouts: both layouts' epochs together (the 2-D map runs 80 epochs in `Draft` and 200 otherwise; the clustering
+space runs 200 in every preset, ruling R19a). Working heap: above the input. Plan: the planner's time estimate
+(rule 8). "Before" is `main` at `4dc19c8` (S19 defaults), run on the same box.
+
+| Set | Preset | `topic_map` (s) | kNN (s) | Layouts (s) | Plan (s) | Clusters | Noise | Working heap (GB) |
+|---|---|---|---|---|---|---|---|---|
+| DBpedia 1M x 1,536 | Before | 597.2 | 273.7 | 282.0 | 451.1 | 997 | 45.6% | 1.194 |
+| | **Draft** | **288.0** | 41.4 | 207.0 | 188.8 | 1,049 | 43.9% | 0.930 |
+| | **Standard** | **393.6** | 67.1 | 284.3 | 245.6 | 1,008 | 45.2% | 1.190 |
+| | **Thorough** | **496.0** | 185.6 | 269.2 | 380.2 | 1,018 | 48.4% | 3.188 |
+| arXiv 200k x 768 | Before | 67.1 | 29.1 | 33.2 | 61.4 | 321 | 57.5% | 0.315 |
+| | **Draft** | **41.8** (35.0, 34.3 at seeds 2, 3) | 8.8 | 28.3 | 29.2 | 324 | 53.9% | 0.207 |
+| | **Standard** | **46.6** | 11.6 | 30.8 | 47.7 | 305 | 56.1% | 0.207 |
+| | **Thorough** | **61.7** | 24.5 | 32.6 | 56.5 | 303 | 57.0% | 0.618 |
+
+- `Draft` is 2.1 times faster than before on DBpedia and 1.6 to 2.0 times on arXiv; `Standard` 1.5 and 1.4 times.
+  The layouts are now most of every run: 72% of `Draft` on DBpedia.
+- The planner underestimates the whole run by 23 to 38% on DBpedia and by up to 30% on arXiv (`Draft`); its
+  estimates are not used to choose anything but the fallback, and were not refitted on this box.
+- `Thorough`'s heap is over spec 5.3 at 1M, as ruling R17 allows; the planner counts it (3,224 bytes per row).

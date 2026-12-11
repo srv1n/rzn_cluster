@@ -126,7 +126,8 @@ file took 3.0 s. Keywords (crate c-TF-IDF over 28.3M term ids, 55,372 terms) too
   grow with the dimension. The truncated runs add exactly their working copy (n x m x 4 bytes).
 - **The 5-D clustering layout is about as long as the kNN step** (121 to 145 s of epochs). Spec 5.2's interim
   rule (no stage slower than the kNN step) fails clearly at 512 and 256, and at full dimension it passes or
-  fails by a few seconds from run to run (seed 2: 152.5 s against 146.2 s), as in S14 on x86.
+  fails by a few seconds from run to run (seed 2: 152.5 s against 146.2 s), as in S14 on x86. (Ruling R19, S20,
+  dropped the interim rule in favour of measured times per preset: S20 section below.)
 - **int8 is slower than full precision here, not faster**: 436.7 s against 349.7 s for full precision at
   the same code (`2a258ba`). Its kNN step takes 205.9 s against 143.7 s, and nearly all of the difference
   is the refinement pass (96.2 s against 38.6 s); the cell join itself (Neighbors 97.9 s against 94.4 s)
@@ -438,6 +439,144 @@ page cache. The ratios below use the faster rerun.
   the square). **Working memory** is 18.6 to 20.2 bytes per row and pool entry between pools 40 and 80, not
   smoothly (64 to 72 adds 254 MB, 72 to 80 adds 128 MB), so the planner counts 21 (`PlanLimits::pool_bytes`):
   1,344 bytes per row at the default against 1,190 measured, and never below a measured pool.
+
+## S20: presets, 1-bit and int8 codes, against pynndescent at matching recall
+
+Ruling R16 asks for three presets with recall targets at 15 against exact search: **Draft** (the default) 0.85 to
+0.90, **Standard** 0.95 to 0.98, **Thorough** 0.99 or more. S20 builds them on compressed codes (`docs/ALGORITHMS.md`,
+part 4): 1-bit codes for Draft and Standard on rows of 1,024 values or more (full rows below), int8 codes for
+Thorough, each list re-ranked on the full rows. A different box from S18 and S19: a Hetzner cx43 of the same type
+(8 vCPU AMD EPYC, 16 GB), rented on 11 Dec 2026, **about 1.5 to 1.6 times slower** than the S19 box (pynndescent at
+16 neighbours on DBpedia: 57.4 s here, 35.6 s there; the S19 default's kNN step inside `topic_map`: 273.7 s against
+183.4 s), so
+every number in this section, ours and pynndescent's, was measured here and only these are compared. Every job ran
+alone as a `systemd-run` unit; load 5 to 8 (the job itself). Truth, recall and pynndescent as in S19
+(`score.py`): 2,000 rows against exact search on the full rows.
+
+Columns. **Bytes/row searched**: what the kNN step compares per row (the full row in `f32`, or its codes).
+**kNN time**: `public graph`, the step alone. **topic_map time**: `public map`, the whole run. **ARI**: `compare`
+against the reference run named in the column, all rows (noise as one class) / rows clustered in both.
+**Working heap**: the kNN step's heap peak above the input (counting allocator); for pynndescent its peak RSS,
+which includes the 6.1 GB input. Spec 5.3's working-memory target at 1M rows is 1.2 GB (700 bytes per row plus
+0.5 GB).
+
+### Per preset, DBpedia 1M x 1,536
+
+The reference for ARI is `Thorough` (seed 1); the seed floor is `Thorough` against itself at seed 2. "Before" is
+`main` at `4dc19c8` (S19 defaults: full rows, pool 64, 200 epochs); its recall is S19's (the graph is the same
+bytes on any machine). The `Draft` rows are at R19a's epochs (2-D map 80, clustering space 200) unless marked.
+
+| Setup | Bytes/row searched | kNN time (s) | Recall@15 vs full-1536 truth | topic_map time (s) | ARI all / clustered vs Thorough | Working heap (GB) |
+|---|---|---|---|---|---|---|
+| Before: S19 defaults (`main`) | 6,144 | 273.7 (in `topic_map`) | 0.9843 | 597.2 | 0.770 / 0.957 | 1.194 |
+| **Draft** (1-bit, bits_pool 32) | 196 | **45.3** | **0.8930** | **288.0** | 0.620 / 0.915 | 0.803 |
+| Draft, clustering space at 125 epochs | 196 | 45.3 | 0.8930 | 227.6 | 0.584 / 0.923 | 0.803 |
+| Draft, 80 epochs for both layouts (R19 before R19a) | 196 | 45.3 | 0.8930 | 197.7 | 0.538 / 0.913 | 0.803 |
+| **Standard** (1-bit, bits_pool 50) | 196 | **68.5** | **0.9533** | **393.6** | 0.694 / 0.942 | 1.174 |
+| **Thorough** (int8, pool 80, re-rank 32) | 1,544 | **192.0** | **0.9914** | **496.0** | reference | 3.172 |
+| Seed floor: Thorough, seed 2 against seed 1 | 1,544 | | | 509.2 | **0.706 / 0.966** | |
+| pynndescent, `n_neighbors` 16 | 6,144 | 57.4 | 0.9124 | | | 10.10 (RSS) |
+| pynndescent, 24 | 6,144 | 96.6 | 0.9614 | | | 10.47 (RSS) |
+| pynndescent, 32 | 6,144 | 130.4 | 0.9779 | | | 10.86 (RSS) |
+| pynndescent, 48 | 6,144 | 214.7 | 0.9903 | | | 11.66 (RSS) |
+
+### Per preset, arXiv 200k x 768
+
+Below 1,024 values the presets compare full rows: `Draft` with pool 16, `Standard` with pool 24; `Thorough` uses
+int8 codes from 256 values.
+
+| Setup | Bytes/row searched | kNN time (s) | Recall@15 vs full-768 truth | topic_map time (s) | ARI all / clustered vs Thorough | Working heap (GB) |
+|---|---|---|---|---|---|---|
+| Before: S19 defaults (`main`) | 3,072 | 29.1 (in `topic_map`) | 0.9962 | 67.1 | 0.788 / 0.966 | 0.315 |
+| **Draft** (full rows, pool 16) | 3,072 | **8.5** | **0.8906** | **41.8** | 0.646 / 0.940 | 0.079 |
+| Draft, seed 2 | 3,072 | | | 35.0 | 0.593 / 0.896 | |
+| Draft, seed 3: one cluster holds 7.3% of the rows | 3,072 | | | 34.3 | 0.553 / 0.670 | |
+| Draft, clustering space at 125 epochs, seeds 1 / 2 / 3 (seed 1: one cluster of 6.8%; seed 3: **2 clusters, 0% noise**) | 3,072 | | | 27.4 / 28.2 / 33.5 | 0.551 / 0.658, 0.597 / 0.932, 0.002 / 0.000 | |
+| Draft, 80 epochs for both layouts (R19 before R19a): **2 clusters, 0% noise** | 3,072 | 8.5 | 0.8906 | 26.0 | 0.002 / 0.000 | 0.079 |
+| **Standard** (full rows, pool 24) | 3,072 | **11.1** | **0.9510** | **46.6** | 0.709 / 0.954 | 0.092 |
+| **Thorough** (int8, pool 80, re-rank 32) | 776 | **23.5** | **0.9983** | **61.7** | reference | 0.614 |
+| Seed floor: Thorough, seed 2 against seed 1 | 776 | | | 62.4 | **0.695 / 0.950** | |
+| pynndescent, `n_neighbors` 16 | 3,072 | 6.9 | 0.9175 | | | 2.00 (RSS) |
+| pynndescent, 24 | 3,072 | 9.6 | 0.9692 | | | 2.13 (RSS) |
+| pynndescent, 32 | 3,072 | 13.7 | 0.9857 | | | 2.24 (RSS) |
+| pynndescent, 48 | 3,072 | 24.2 | 0.9966 | | | 2.45 (RSS) |
+
+### Does the clustering collapse at 200 epochs?
+
+R19a first gave `Draft`'s clustering space 125 epochs; it moved to 200 when one arXiv seed in three still
+collapsed (`docs/ALGORITHMS.md`, layout parameters: the cause is a flip in excess-of-mass selection, not the
+layout). Every finished `topic_map` run of S20 whose clustering space had 200 epochs, without new runs for this
+count (clusters; share of all rows in the largest cluster):
+
+| Set | Runs at 200 clustering-space epochs | Collapsed to 2 clusters | One cluster over 5% of the rows |
+|---|---|---|---|
+| arXiv 200k | `Standard` seed 1 (305; 1.6%), `Thorough` seeds 1 and 2 (303, 298; 1.5%, 1.4%), S19 defaults (321; 1.6%), `Draft`'s kNN seeds 1, 2, 3 (324, 317, 290; 1.5%, 1.3%, **7.3%**) | 0 of 7 | 1 of 7 (`Draft`, seed 3) |
+| DBpedia 1M | `Standard` (1,008; 1.6%), `Thorough` seeds 1 and 2 (1,018, 1,007; 0.8%, 0.8%), S19 defaults (997; 1.2%), `Draft` (1,049; 1.4%) | 0 of 5 | 0 of 5 |
+
+No run at 200 epochs collapsed. The partial flip (a cluster of about 7% of the rows that `Thorough` splits into
+many) hit one of the seven arXiv runs, a `Draft` one; it is the same comparison lower in the tree and the same
+size (6.8 to 7.3%) as at 120 to 150 epochs. `Standard` and `Thorough` showed neither, but on four arXiv and four
+DBpedia runs, which cannot rule it out. At 80 epochs DBpedia did not collapse in any of six runs (`Draft` and the
+five Matryoshka rows below, which used 80); arXiv collapsed in all four.
+
+### Against pynndescent at matching recall
+
+pynndescent's time at a preset's recall is interpolated linearly between its two nearest measured points (12, 16,
+24, 32, 40 and 48 neighbours; 12 gave 0.698 in 41.3 s on DBpedia, 40 gave 0.9863 in 148.7 s on DBpedia and 0.993
+in 18.8 s on arXiv).
+
+| Preset | DBpedia: ours / pynndescent at the same recall | Faster? | arXiv: ours / pynndescent | Faster? |
+|---|---|---|---|---|
+| Draft | 45.3 s / about 56 s at 0.893 | **yes, 1.24 times** | 8.5 s at 0.891 / 6.9 s at 0.918 (its 16; 12 was not timed cleanly) | **no, at least 1.24 times slower** |
+| Standard | 68.5 s / about 90 s at 0.953 | **yes, 1.32 times** | 11.1 s / about 8.6 s at 0.951 | **no, 1.29 times slower** |
+| Thorough | 192.0 s at 0.9914 / more than 214.7 s (its 48 reaches 0.9903) | **yes, at least 1.12 times** | 23.5 s at 0.998 / beyond pynndescent's 48 (0.9966 in 24.2 s) | **yes** (higher recall in less time) |
+
+- **On 1,536-d DBpedia every preset is faster than pynndescent at matching recall**, the first time this crate's
+  kNN step is (S19's took about 1.9 times pynndescent's time). 1-bit codes are 196 bytes per row against
+  6,144: the descent's gathers shrink 31 times, and a comparison is 24 popcounts.
+- **On 768-d arXiv, Draft and Standard are slower than pynndescent at matching recall: about 25 to 30%.**
+  Below 1,024 values the presets compare full rows (1-bit codes stall there, `docs/ALGORITHMS.md`), which is
+  S19's descent at a smaller pool. At S19's pools of 32 and 48 on this box the gap is 21 to 22% (13.6 s against
+  about 11.3 s at 0.976; 22.3 s against about 18.3 s at 0.992). Thorough's int8 codes are faster than pynndescent
+  here.
+- **Int8 needed its own kernel.** The first int8 path (sign-extend to 16 bits, auto-vectorised) was slower than
+  `f32`: Thorough's settings took 426 s on DBpedia. The AVX2 kernel (unsigned-by-signed byte multiply-add, four
+  rows per load of the query, exact integers) took the cell search from 90 to 20 s and the descent at pool 64 from
+  229 to 113 s; Thorough now takes 192 s.
+- **Standard's working heap is 1.174 GB, inside 1.2 GB.** The planner estimates 1,246 bytes per row (21 per
+  pool entry, S19's largest measured, plus the whole 196 bytes of codes): 4% over, so its rule 2 note overstates
+  Standard. `bits_pool` 52 measured 1.201 GB, over the target; 50 is the largest pool inside it.
+- **Thorough exceeds spec 5.3, as ruling R17 allows**: 3.17 GB above the input (int8 codes 1.54 GB, lists of 80).
+  The planner counts 3,224 bytes per row and says so; with less than about 5 GB free it falls back to Standard's
+  settings.
+
+### Matryoshka 512 with 1-bit codes
+
+`text-embedding-3-large` is Matryoshka-trained: its first 512 values are themselves an embedding (S18 measured
+the 512 and 256 cuts). Five ways to search DBpedia 1M, every recall against exact neighbours **on the full 1,536
+values** (the same truth as above), so what a cut loses shows. All at `Draft`'s kNN settings (pool 32) and, for
+the `topic_map` columns, `Draft`'s layouts as first measured (80 epochs for both layouts, the same for every row;
+none of them collapsed).
+ARI against row 1; the seed floor is row 1 against itself at seed 2. Working heap: the kNN step's, above the
+input and (rows 3 and 4) above the 2.05 GB 512-value copy the run keeps beside the input.
+
+| Setup | Bytes/row searched | kNN time (s) | Recall@15 vs full-1536 truth | topic_map time (s) | ARI all / clustered vs full f32 | Working heap (GB) |
+|---|---|---|---|---|---|---|
+| 1. Full 1,536, `f32` (reference) | 6,144 | 126.4 | 0.9525 | 270.4 | reference | 0.606 |
+| Seed floor: row 1, seed 2 against seed 1 | 6,144 | | | 275.3 | **0.601 / 0.899** | |
+| 2. Full 1,536, 1-bit codes, re-rank on 1,536 (`Draft`) | 196 | 45.3 | 0.8930 | 197.7 | 0.660 / 0.960 | 0.803 |
+| 3. Matryoshka 512, `f32` (cut and renormalised) | 2,048 | 63.7 + 1.4 cut | 0.7654 | 202.0 | 0.546 / 0.905 | 0.600 + 2.05 copy |
+| 4. Matryoshka 512, 1-bit codes, re-rank on 512 | 68 | 32.4 + 1.3 cut | 0.6685 | 171.6 | 0.506 / 0.826 | 0.669 + 2.05 copy |
+| 5. 1-bit codes of the 512 prefix, re-rank on the full 1,536 (`code_dims` 512) | 68 | 35.0 | 0.6974 | 176.7 | 0.555 / 0.919 | 0.677 |
+
+- **The cut costs more neighbours than the codes do.** 1-bit codes of all 1,536 values keep 0.893 of the true
+  neighbours; the 512 cut keeps 0.765 even in `f32`, and 0.67 to 0.70 with 1-bit codes. Row 5 re-ranks on the
+  full rows but still finds only 0.697: the candidates the 512-value codes bring are the wrong ones, and re-ranking
+  cannot add a neighbour that is not in the pool.
+- **Row 2 is the best trade here**: faster than rows 1 and 3, closer to exact than rows 3 to 5, and its clusters
+  agree with row 1's above the seed floor (0.660 against 0.601), while rows 3 to 5 fall below it (0.51 to 0.56). Rows 4 and 5
+  save 10 to 13 s of kNN over row 2 for a quarter fewer true neighbours. Row 5 needed one new setting
+  (`KnnParams::code_dims`).
 
 ## Code versions and what was not done
 

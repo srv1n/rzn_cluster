@@ -9,9 +9,10 @@ use crate::error::{Error, Result, invalid, try_vec};
 use crate::guard::{Degenerate, InputReport, Reason};
 use crate::hdbscan::{Clustering, HdbscanParams, hdbscan};
 use crate::knn::{KnnGraph, KnnMethod, KnnParams, knn_graph};
-use crate::layout::{Layout, LayoutParams, curve, layout};
+use crate::layout::{Layout, LayoutParams, curve, layout, layout_start};
 use crate::place::{Drift, MODEL_FORMAT_VERSION, MapModel, ModelParams, ModelParts, PlaceParams, merged_report, place};
-use crate::plan::{Budget, Hints, Machine, PLACE_CHUNK, Plan, calibrate, plan};
+use crate::plan::{Budget, Hints, Machine, PLACE_CHUNK, Plan, PlanLimits, calibrate, plan};
+use crate::quality::Quality;
 use crate::reduce::{self, Reduction, reduce};
 use crate::rng::{Rng, mix};
 use crate::tree::{TopicTree, centroids, topic_tree};
@@ -28,19 +29,50 @@ pub enum ClusterSpace {
 }
 
 impl Default for ClusterSpace {
+    /// [`ClusterSpace::preset`] of [`Quality::Draft`].
     fn default() -> Self {
-        ClusterSpace::Layout(LayoutParams { dim: 5, min_dist: 0.0, ..Default::default() })
+        ClusterSpace::preset(Quality::Draft)
     }
 }
 
+impl ClusterSpace {
+    /// A 5-D layout with `min_dist` 0 and, above 10,000 rows, 200 epochs in every preset (ruling R19a):
+    /// `Draft`'s 80 epochs are for the 2-D map only. At 80 epochs the clustering space of 200,000 arXiv rows
+    /// collapsed to 2 clusters with no noise, at 125 it still did with one seed in three, and at 150 one
+    /// cluster held a large share of the rows; the cause is a flip in excess-of-mass selection (S20,
+    /// `docs/ALGORITHMS.md`).
+    pub fn preset(q: Quality) -> ClusterSpace {
+        ClusterSpace::Layout(LayoutParams {
+            dim: 5,
+            min_dist: 0.0,
+            large_epochs: space_epochs(q),
+            ..LayoutParams::preset(q)
+        })
+    }
+}
+
+/// The clustering space's layout epochs above 10,000 rows in a preset (ruling R19a): 200 in each.
+pub(crate) fn space_epochs(_q: Quality) -> usize {
+    200
+}
+
 /// Parameters of [`topic_map`].
+///
+/// `TopicMapParams::default()` is [`TopicMapParams::preset`] of [`Quality::Draft`] (ruling R16). Start
+/// from another preset and change any field: `TopicMapParams { embedder: "m".into(),
+/// ..TopicMapParams::preset(Quality::Standard) }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopicMapParams<'g> {
-    /// The kNN graph: `k`, `dup_eps`, cells and refinement. The method, `probes` and the exact threshold
-    /// come from the plan.
+    /// The kNN graph: `k`, `dup_eps`, cells, refinement, pool, codes and re-rank depth. The method,
+    /// `probes` and the exact threshold come from the plan, and so do `codes`, `pool` and `rerank` when
+    /// a `Thorough` plan falls back to `Standard` (ruling R17).
     pub knn: KnnParams,
     /// The map (2-D by default).
     pub map: LayoutParams,
+    /// Skip laying out the map (ruling R19; off in every preset): `map` is then only its start (the top
+    /// principal components of the rows, scaled), which costs a small part of the layout's time. Clusters,
+    /// tree and representatives do not change. Needs the clustering space to be a layout of its own.
+    pub skip_map: bool,
     /// Where HDBSCAN runs.
     pub cluster_space: ClusterSpace,
     /// HDBSCAN. Its `path` comes from the plan (rule 7). Unset `min_cluster_size` and `min_samples` scale
@@ -71,11 +103,30 @@ pub struct TopicMapParams<'g> {
 }
 
 impl Default for TopicMapParams<'_> {
+    /// [`TopicMapParams::preset`] of [`Quality::Draft`], the default preset (ruling R16).
     fn default() -> Self {
+        TopicMapParams::preset(Quality::Draft)
+    }
+}
+
+impl TopicMapParams<'_> {
+    /// Every setting a preset controls (rulings R16 to R19): the kNN graph ([`KnnParams::preset`]), the
+    /// map and the clustering space's epochs ([`LayoutParams::preset`]) and the planner's view of both
+    /// ([`PlanLimits::preset`]); the rest is the same in every preset. Change any field afterwards.
+    ///
+    /// ```
+    /// use rzn_cluster::{KnnCodes, Quality, TopicMapParams};
+    /// let p = TopicMapParams::preset(Quality::Thorough);
+    /// assert_eq!(p.knn.codes, KnnCodes::Int8);
+    /// assert_eq!(p.map.large_epochs, 200);
+    /// assert_eq!(TopicMapParams::default().map.large_epochs, 80); // Draft
+    /// ```
+    pub fn preset(q: Quality) -> Self {
         TopicMapParams {
-            knn: KnnParams::default(),
-            map: LayoutParams::default(),
-            cluster_space: ClusterSpace::default(),
+            knn: KnnParams::preset(q),
+            map: LayoutParams::preset(q),
+            skip_map: false,
+            cluster_space: ClusterSpace::preset(q),
             hdbscan: HdbscanParams::default(),
             level_sizes: vec![50, 10],
             representatives: RepresentativeParams::default(),
@@ -85,7 +136,7 @@ impl Default for TopicMapParams<'_> {
             machine: None,
             ram_cap: None,
             budget: Budget::default(),
-            hints: Hints::default(),
+            hints: Hints { limits: PlanLimits::preset(q), ..Hints::default() },
             neighbors: None,
         }
     }
@@ -181,6 +232,9 @@ fn validate(v: &Vectors, p: &TopicMapParams) -> Result<()> {
         return invalid("knn.dup_eps", "must be finite and at least 0");
     }
     p.map.validate()?;
+    if p.skip_map && p.cluster_space == ClusterSpace::Map {
+        return invalid("skip_map", "needs a clustering space of its own (ClusterSpace::Layout), not the map");
+    }
     if let ClusterSpace::Layout(lp) = &p.cluster_space {
         lp.validate()?;
     }
@@ -263,6 +317,17 @@ pub fn topic_map(v: &Vectors, p: &TopicMapParams, c: &Control) -> Result<TopicMa
             hints.has_neighbors |= p.neighbors.is_some();
             hints.limits.k = p.knn.k;
             hints.limits.pool = p.knn.pool;
+            hints.limits.bits_pool = p.knn.bits_pool;
+            hints.limits.codes = p.knn.codes;
+            hints.limits.rerank = p.knn.rerank;
+            hints.limits.bits_min_dim = p.knn.bits_min_dim;
+            hints.limits.code_dims = p.knn.code_dims;
+            hints.limits.large_epochs = p.map.large_epochs;
+            hints.limits.space_epochs = match &p.cluster_space {
+                ClusterSpace::Layout(l) => l.large_epochs,
+                ClusterSpace::Map => 0,
+            };
+            hints.limits.layouts = if p.skip_map { 1 } else { 2 };
             plan(n, d, &machine, &p.budget, &hints)
         }
     };
@@ -437,13 +502,17 @@ fn fit(fv: &Vectors, input_dim: usize, plan: &Plan, p: &TopicMapParams, c: &Cont
                 method: plan.knn.unwrap_or(KnnMethod::Auto),
                 probes: plan.probes,
                 exact_below: p.hints.limits.exact_below,
+                codes: plan.codes,
+                pool: plan.pool,
+                bits_pool: plan.pool,
+                rerank: plan.rerank,
                 ..p.knn.clone()
             };
             graph_owned = knn_graph(fv, &kp, c)?;
             &graph_owned
         }
     };
-    let map = layout(fv, graph, &p.map, c)?;
+    let map = if p.skip_map { layout_start(fv, graph, &p.map, c)? } else { layout(fv, graph, &p.map, c)? };
     let clustering = cluster(fv, graph, &map, plan, p, c)?;
     let (tree, reps) = if clustering.labels.n_clusters() > 0 {
         let cent = centroids(fv, &clustering.labels)?;
